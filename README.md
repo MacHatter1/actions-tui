@@ -4,7 +4,7 @@
 
 **Stop alt-tabbing to GitHub and clicking through four pages just to see why CI failed.**
 
-A native, pure-Rust terminal UI for GitHub Actions — failed jobs open straight to the error, jobs move live on a Gantt waterfall, panels drag and dock anywhere, and timers disarm when idle. No third-party account or SaaS required.
+A native, pure-Rust terminal UI for GitHub Actions. Failed jobs open straight to the error, jobs move live on a Gantt waterfall, panels drag and dock anywhere, and timers disarm when idle. No third-party account or SaaS required.
 
 <p>
   <img alt="Rust 1.88+" src="https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square&logo=rust">
@@ -63,7 +63,7 @@ actions-tui --repo owner/name
 
 ### 2. Live Pipeline Visibility
 - **Compact Status Tree (default):** Completed and queued jobs collapse to one row; active jobs show smooth fractional progress bars, live spinners, and remaining-time ETAs estimated from recent run history.
-- **Live Gantt Waterfall (`v`):** Switch to a shared time-axis waterfall to see job parallelism, start offsets, live now-cursor, and over-estimate warnings. Click any expanded step — or press **`Ctrl+K`** — to jump straight to that step's logs.
+- **Live Gantt Waterfall (`v`):** Switch to a shared time-axis waterfall to see job parallelism, start offsets, live now-cursor, and over-estimate warnings. Click any expanded step (or press **`Ctrl+K`**) to jump straight to that step's logs.
 
 <p align="center">
   <img alt="actions-tui live Gantt waterfall view" src="assets/screenshot-waterfall.png" width="920">
