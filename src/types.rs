@@ -236,3 +236,52 @@ pub fn format_duration(secs: u64) -> String {
         format!("{h}h {m:02}m")
     }
 }
+
+/// Computes the panel workspace area inside the terminal frame, reserving 1 row for the top
+/// header bar and 1 row for the bottom status/keybindings bar. Safely handles tiny terminals.
+pub fn workspace_area(terminal_area: ratatui::layout::Rect) -> ratatui::layout::Rect {
+    if terminal_area.height <= 2 || terminal_area.width == 0 {
+        return ratatui::layout::Rect::new(
+            terminal_area.x,
+            terminal_area.y,
+            terminal_area.width,
+            0,
+        );
+    }
+    ratatui::layout::Rect::new(
+        terminal_area.x,
+        terminal_area.y + 1,
+        terminal_area.width,
+        terminal_area.height - 2,
+    )
+}
+
+/// Immutable snapshot of application state passed to `ui::render`.
+pub struct UiState<'a> {
+    pub now: DateTime<Utc>,
+    pub repo_label: &'a str,
+    pub is_demo: bool,
+    pub layout: &'a crate::layout::PanelLayout,
+    pub focused: PanelId,
+    pub drag: Option<crate::layout::DragState>,
+    pub runs: &'a [WorkflowRun],
+    pub selected_run: usize,
+    pub jobs: &'a [Job],
+    pub selected_job: usize,
+    pub log: &'a crate::log_index::LogIndex,
+    pub log_scroll: usize,
+    pub log_hscroll: usize,
+    pub log_loading: bool,
+    pub search_query: &'a str,
+    pub search_active: bool,
+    pub search_matches: &'a [usize],
+    pub current_search_match: Option<usize>,
+    pub status_message: Option<&'a str>,
+    pub error_banner: Option<&'a str>,
+    pub rate_limit_remaining: Option<u32>,
+    pub rate_limit_limit: Option<u32>,
+    pub show_help: bool,
+    pub last_frame_us: u64,
+    pub idle_mode: bool,
+}
+
