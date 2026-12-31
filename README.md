@@ -7,7 +7,7 @@
 A native, pure-Rust terminal UI for GitHub Actions. Failed jobs open straight to the error, jobs move live on a Gantt waterfall, panels drag and dock anywhere, and timers disarm when idle. No third-party account or SaaS required.
 
 <p>
-  <img alt="Rust 1.88+" src="https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square&logo=rust">
+  <img alt="Rust 1.91+" src="https://img.shields.io/badge/rust-1.91%2B-orange?style=flat-square&logo=rust">
   <img alt="Pure Rust TLS" src="https://img.shields.io/badge/TLS-rustls%20(no%20OpenSSL)-7cc7ff?style=flat-square">
   <img alt="Viewport Render" src="https://img.shields.io/badge/96k%20log%20render-0.18%20ms%2Fpage-6fd08c?style=flat-square">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-b79cff?style=flat-square">
@@ -23,7 +23,7 @@ A native, pure-Rust terminal UI for GitHub Actions. Failed jobs open straight to
 
 ## Quick Start
 
-Requires **Rust 1.88+** (edition 2024). Zero C/OpenSSL system libraries needed (`reqwest` uses `rustls`).
+Requires **Rust 1.91+** (edition 2024). Zero C/OpenSSL system libraries needed (`reqwest` uses `rustls`).
 
 ```bash
 # 1. Try the interactive demo immediately (no GitHub token needed)

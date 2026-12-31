@@ -2,11 +2,10 @@
 name = "actions-tui"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.91"
 license = "MIT"
 description = "Blazing-fast pure-Rust TUI for tracking GitHub Actions builds and logs"
 repository = "https://github.com/MacHatter1/actions-tui"
-homepage = "https://github.com/MacHatter1/actions-tui"
 readme = "README.md"
 keywords = ["github-actions", "tui", "ci", "cli", "ratatui"]
 categories = ["command-line-utilities", "development-tools"]
