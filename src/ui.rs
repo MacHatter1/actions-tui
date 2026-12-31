@@ -7,7 +7,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     layout::DropZone,
@@ -180,7 +180,7 @@ fn panel_block<'a>(panel: PanelId, state: &UiState<'a>) -> Block<'a> {
             ));
         }
         title.push(muted(format!("  Ln {}", grouped_count(current))));
-        if !state.search_query.is_empty() {
+        if !state.search_active && !state.search_query.is_empty() {
             title.push(Span::styled(format!("  {}", match_summary(state)), ACCENT));
         }
     }
@@ -541,24 +541,37 @@ fn render_logs(frame: &mut Frame<'_>, area: Rect, state: &UiState<'_>) {
         let (x, y) = buffer.set_stringn(row.x, row.y, number, width, base.patch(gutter_style));
         let (x, y) = buffer.set_stringn(x, y, marker, usize::from(row.right() - x), base.fg(color));
         if row.right().saturating_sub(x) > 1 {
-            buffer.set_stringn(
-                x + 1,
-                y,
-                skip_chars(&line, state.log_hscroll),
-                usize::from(row.right() - x - 1),
-                base.fg(color),
-            );
+            let (padding, visible) = clip_log_line(&line, state.log_hscroll);
+            if padding < usize::from(row.right() - x - 1) {
+                let x = x + 1 + padding as u16;
+                buffer.set_stringn(x, y, visible, usize::from(row.right() - x), base.fg(color));
+            }
         }
     }
 }
 
-fn skip_chars(text: &str, count: usize) -> &str {
-    if count == 0 {
-        return text;
+fn clip_log_line(text: &str, mut cells: usize) -> (usize, &str) {
+    if cells == 0 {
+        return (0, text);
     }
-    text.char_indices()
-        .nth(count)
-        .map_or("", |(byte, _)| &text[byte..])
+
+    let mut start = 0;
+    for grapheme in Span::raw(text).styled_graphemes(Style::new()) {
+        let symbol = grapheme.symbol;
+        let mut chars = symbol.chars();
+        let width = match (chars.next(), chars.next()) {
+            (Some(ch), None) => ch.width().unwrap_or(0),
+            _ if symbol.chars().any(char::is_control) => 0,
+            _ => symbol.width(),
+        };
+        start += symbol.len();
+        if width >= cells {
+            // A partially clipped wide glyph leaves its remaining cells blank.
+            return (width - cells, &text[start..]);
+        }
+        cells -= width;
+    }
+    (0, "")
 }
 
 fn push_field<'a>(line: &mut Line<'a>, label: &'static str, value: impl Into<Cow<'a, str>>) {
@@ -729,20 +742,17 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &UiState<'_>) {
     frame.buffer_mut().set_style(area, Style::new().bg(BAR));
 
     if state.search_active {
-        let summary = muted(format!("  {} ", match_summary(state)));
-        let mut instructions = Line::from(vec![
-            summary.clone(),
+        let instructions = Line::from(vec![
+            muted("  "),
             Span::styled("[Enter]", bold(ACCENT)),
-            muted(" apply  "),
+            muted(" search  "),
             Span::styled("[Esc]", bold(ACCENT)),
-            muted(" cancel "),
+            muted(" cancel"),
         ]);
-        let available = usize::from(area.width.saturating_sub(8));
-        if instructions.width() > available {
-            instructions = Line::from(summary);
-        }
-        let reserved = if instructions.width() <= available {
-            instructions.width() as u16
+        let instructions_width = instructions.width();
+        let minimum_input_width = state.search_query.width().saturating_add(2).min(8);
+        let reserved = if instructions_width + minimum_input_width <= usize::from(area.width) {
+            instructions_width as u16
         } else {
             0
         };
@@ -757,25 +767,24 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &UiState<'_>) {
             usize::from(input_width.saturating_sub(2)),
             input_style,
         );
-        buffer.set_stringn(
+        let (x, y) = buffer.set_stringn(
             x,
             y,
             "█",
             usize::from(area.x + input_width - x),
             input_style,
         );
-        frame.render_widget(
-            instructions,
-            Rect::new(area.x + input_width, area.y, reserved, 1),
-        );
+        buffer.set_line(x, y, &instructions, reserved);
         return;
     }
 
     let mut hints = Vec::new();
+    let summary;
     let jumps = if state.search_query.is_empty() {
         ("e/n/N", "errors")
     } else {
-        ("n/N", "matches")
+        summary = match_summary(state);
+        ("n/N", summary.as_str())
     };
     for (keys, action) in [
         ("q", "quit"),
@@ -1177,24 +1186,44 @@ mod tests {
     }
 
     #[test]
-    fn renders_search_status_and_help() {
+    fn hides_match_count_until_search_is_applied() {
         let layout = PanelLayout::default_layout();
-        let log = LogIndex::empty();
+        let log = LogIndex::from_text("test one\nother\ntest two".into());
         let mut state = UiState {
             search_active: true,
-            search_query: "雪",
-            search_matches: &[1, 3],
+            search_query: "test",
             ..empty_state(&layout, &log)
         };
 
         let buffer = draw(120, 40, &state);
-        // Wide glyphs occupy a second buffer cell even though the terminal shows one glyph.
         let footer = text_in(&buffer, row(buffer.area, 39));
-        for expected in ["/雪", "█", "2 matches", "[Enter] apply", "[Esc] cancel"] {
-            assert!(footer.contains(expected), "{footer:?}");
+        assert_eq!(footer.trim_end(), "/test█  [Enter] search  [Esc] cancel");
+        let logs = panel_rect(&buffer, &layout, PanelId::Logs);
+        assert!(!text_in(&buffer, row(logs, 0)).contains("0 matches"));
+        for (width, expected) in [(35, "/test█"), (36, footer.trim_end())] {
+            let buffer = draw(width, 2, &state);
+            assert_eq!(text_in(&buffer, row(buffer.area, 1)).trim_end(), expected);
         }
 
         state.search_active = false;
+        for (matches, summary) in [
+            (&[][..], "0 matches"),
+            (&[0], "1 match"),
+            (&[0, 2], "2 matches"),
+        ] {
+            state.search_matches = matches;
+            let buffer = draw(120, 40, &state);
+            let footer = text_in(&buffer, row(buffer.area, 39));
+            assert!(footer.contains(&format!("n/N:{summary} ")), "{footer:?}");
+            assert!(text_in(&buffer, row(logs, 0)).contains(summary));
+        }
+    }
+
+    #[test]
+    fn renders_status_and_help() {
+        let layout = PanelLayout::default_layout();
+        let log = LogIndex::empty();
+        let mut state = empty_state(&layout, &log);
         state.status_message = Some("Layout restored");
         state.error_banner = Some("GitHub API unavailable");
         state.idle_mode = true;
@@ -1216,12 +1245,39 @@ mod tests {
     }
 
     #[test]
+    fn scrolls_by_display_cells_without_splitting_graphemes() {
+        let layout = PanelLayout::default_layout();
+        let log = LogIndex::from_text("e\u{301}雪🧑🏽‍💻z".into());
+        let mut state = empty_state(&layout, &log);
+        for (scroll, expected) in [
+            (0, "e\u{301}雪 🧑🏽‍💻 z"),
+            (1, "雪 🧑🏽‍💻 z"),
+            (2, " 🧑🏽‍💻 z"),
+            (3, "🧑🏽‍💻 z"),
+            (4, " z"),
+            (5, "z"),
+            (6, ""),
+            (usize::MAX, ""),
+        ] {
+            state.log_hscroll = scroll;
+            let buffer = draw(120, 40, &state);
+            let logs = panel_rect(&buffer, &layout, PanelId::Logs);
+            let body = Rect::new(logs.x + 6, logs.y + 1, logs.width - 7, 1);
+            let visible = text_in(&buffer, body);
+            assert_eq!(visible.trim_end(), expected, "scroll {scroll}");
+        }
+
+        assert_eq!(clip_log_line("", 1), (0, ""));
+        assert_eq!(clip_log_line("\te\u{301}z", 1), (0, "z"));
+    }
+
+    #[test]
     fn scrolls_multibyte_logs_and_colors_search_and_severity() {
         let layout = PanelLayout::default_layout();
         let log =
             LogIndex::from_text("é雪🦀 tail\nwarning: careful\nerror: broken\nother tail".into());
         let mut state = UiState {
-            log_hscroll: 2,
+            log_hscroll: 3,
             search_query: "tail",
             search_matches: &[0, 3],
             current_search_match: Some(1),
@@ -1239,7 +1295,7 @@ mod tests {
             buffer[(logs.x + 4, body_first + 3)].bg
         );
 
-        for scroll in [log.raw_line(0).unwrap().chars().count(), usize::MAX] {
+        for scroll in [log.raw_line(0).unwrap().width(), usize::MAX] {
             state.log_hscroll = scroll;
             let buffer = draw(120, 40, &state);
             let visible = text_in(&buffer, row(logs, 1));

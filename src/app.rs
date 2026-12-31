@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     fmt,
     future::pending,
     io::{self, Stdout},
@@ -30,6 +30,7 @@ use ratatui::{
 };
 use tokio::{
     sync::mpsc,
+    task::JoinHandle,
     time::{self, Instant as TokioInstant, Interval, MissedTickBehavior},
 };
 
@@ -43,7 +44,10 @@ use crate::{
 };
 
 const DEMO_REPO: &str = "harbor-labs/actions-tui";
+const JOBS_CACHE_SIZE: usize = 16;
 const LOG_CACHE_SIZE: usize = 8;
+const LOG_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const BLOCKING_SEARCH_THRESHOLD: usize = 5_000;
 const ERROR_CONTEXT: usize = 3;
 const REFRESHING: &str = "Refreshing GitHub Actions";
 const BENCH_FRAMES: usize = 200;
@@ -61,9 +65,12 @@ impl TerminalGuard {
         enable_raw_mode().context("enabling terminal raw mode")?;
         let active = Arc::new(AtomicBool::new(true));
         let previous_hook: PanicHook = panic::take_hook().into();
+        let owner_thread = std::thread::current().id();
         let (restore_on_panic, report_panic) = (active.clone(), previous_hook.clone());
         panic::set_hook(Box::new(move |info| {
-            restore_terminal(&restore_on_panic);
+            if std::thread::current().id() == owner_thread {
+                restore_terminal(&restore_on_panic);
+            }
             report_panic(info);
         }));
         let guard = Self {
@@ -119,12 +126,64 @@ enum Fetch {
 enum FetchResult {
     Runs(Result<Option<Vec<WorkflowRun>>>),
     Jobs(RunSelection, Result<Arc<[Job]>>),
-    Log(JobSelection, Result<Arc<LogIndex>>),
+    Log(JobSelection, Result<IndexedLog>),
 }
 
 struct AppEvent {
     result: FetchResult,
     rate_limit: RateLimit,
+    retry_at: Option<TokioInstant>,
+}
+
+fn retry_deadline(rate_limit: RateLimit, backoff: Option<Duration>) -> Option<TokioInstant> {
+    let rate_limit_reset = if rate_limit.remaining == Some(0) {
+        rate_limit
+            .reset_epoch
+            .and_then(|epoch| DateTime::from_timestamp(epoch, 0))
+            .and_then(|reset| (reset - Utc::now()).to_std().ok())
+    } else {
+        None
+    };
+    backoff
+        .max(rate_limit_reset)
+        .filter(|delay| !delay.is_zero())
+        .and_then(|delay| TokioInstant::now().checked_add(delay))
+}
+
+#[derive(Clone)]
+struct IndexedLog {
+    index: Arc<LogIndex>,
+    cache_bytes: usize,
+}
+
+impl IndexedLog {
+    fn from_text(text: String) -> Self {
+        let text_bytes = text.capacity();
+        let index = Arc::new(LogIndex::from_text(text));
+        // Allow for the spare capacity of the three growing index vectors.
+        let vector_bytes = [
+            index.line_count(),
+            index.error_lines().len(),
+            index.warning_lines().len(),
+        ]
+        .into_iter()
+        .filter(|&len| len != 0)
+        .map(|len| len.next_power_of_two().max(4) * size_of::<usize>())
+        .sum::<usize>();
+        Self {
+            index,
+            cache_bytes: text_bytes + vector_bytes + size_of::<LogIndex>(),
+        }
+    }
+}
+
+fn cache_jobs(
+    jobs_by_run: &mut BTreeMap<u64, Arc<[Job]>>,
+    id: u64,
+    jobs: Arc<[Job]>,
+) -> Option<u64> {
+    jobs_by_run.insert(id, jobs);
+    (jobs_by_run.len() > JOBS_CACHE_SIZE).then(|| jobs_by_run.pop_first().unwrap().0)
 }
 
 async fn github_worker(
@@ -133,35 +192,41 @@ async fn github_worker(
     events: mpsc::UnboundedSender<AppEvent>,
 ) {
     // GitHubClient retains ETags even when the user switches to another run.
-    let mut jobs_by_run = HashMap::<u64, Arc<[Job]>>::new();
+    let mut jobs_by_run = BTreeMap::new();
     while let Some(command) = commands.recv().await {
         let result = match command {
             Fetch::Runs => FetchResult::Runs(client.fetch_runs(50).await),
             Fetch::Jobs(run) => {
-                let result = client.fetch_jobs(run.id).await.map(|response| {
-                    if let Some(jobs) = response {
-                        jobs_by_run.insert(run.id, jobs.into());
+                let result = match client.fetch_jobs(run.id).await {
+                    Ok(Some(jobs)) => {
+                        let jobs: Arc<[Job]> = jobs.into();
+                        if let Some(evicted) = cache_jobs(&mut jobs_by_run, run.id, jobs.clone()) {
+                            client.invalidate_jobs_etag(evicted);
+                        }
+                        Ok(jobs)
                     }
-                    jobs_by_run.get(&run.id).cloned().unwrap_or_default()
-                });
+                    Ok(None) => Ok(jobs_by_run.get(&run.id).cloned().unwrap_or_default()),
+                    Err(error) => Err(error),
+                };
                 FetchResult::Jobs(run, result)
             }
             Fetch::Log(job) => {
                 let result = match client.fetch_job_log(job.id).await {
-                    Ok(text) => {
-                        tokio::task::spawn_blocking(move || Arc::new(LogIndex::from_text(text)))
-                            .await
-                            .context("indexing job log")
-                    }
+                    Ok(text) => tokio::task::spawn_blocking(move || IndexedLog::from_text(text))
+                        .await
+                        .context("indexing job log"),
                     Err(error) => Err(error),
                 };
                 FetchResult::Log(job, result)
             }
         };
+        let rate_limit = client.rate_limit();
+        let retry_at = retry_deadline(rate_limit, client.backoff_remaining());
         if events
             .send(AppEvent {
                 result,
-                rate_limit: client.rate_limit(),
+                rate_limit,
+                retry_at,
             })
             .is_err()
         {
@@ -176,6 +241,12 @@ struct GitHubRequests {
     runs: bool,
     jobs: Option<RunSelection>,
     log: Option<JobSelection>,
+    backoff: Option<Backoff>,
+}
+
+struct Backoff {
+    until: TokioInstant,
+    message: String,
 }
 
 impl GitHubRequests {
@@ -186,6 +257,7 @@ impl GitHubRequests {
             runs: true,
             jobs: None,
             log: None,
+            backoff: None,
         }
     }
 
@@ -193,9 +265,18 @@ impl GitHubRequests {
         self.in_flight.is_some() || self.runs || self.jobs.is_some() || self.log.is_some()
     }
 
+    fn expire_backoff(&mut self, now: TokioInstant) -> bool {
+        if self.backoff.as_ref().is_some_and(|b| b.until <= now) {
+            self.backoff = None;
+            true
+        } else {
+            false
+        }
+    }
+
     fn dispatch(&mut self) -> Result<()> {
         // One request in flight keeps fast selection changes from creating a request backlog.
-        if self.in_flight.is_none() {
+        if self.in_flight.is_none() && self.backoff.is_none() {
             let next = if let Some(run) = self.jobs.take() {
                 Some(Fetch::Jobs(run))
             } else if let Some(job) = self.log.take() {
@@ -215,6 +296,12 @@ impl GitHubRequests {
         }
         Ok(())
     }
+}
+
+struct SearchResult {
+    generation: u64,
+    matches: Vec<usize>,
+    jump: bool,
 }
 
 enum Source {
@@ -240,7 +327,7 @@ pub struct App {
     selected_job: usize,
     job_generation: u64,
     log: Arc<LogIndex>,
-    log_cache: VecDeque<(u64, Arc<LogIndex>)>,
+    log_cache: VecDeque<(u64, IndexedLog)>,
     log_scroll: usize,
     log_hscroll: usize,
     log_loading: bool,
@@ -249,6 +336,9 @@ pub struct App {
     search_editing: bool,
     search_matches: Vec<usize>,
     current_search_match: Option<usize>,
+    search_gen: u64,
+    pending_search: Option<bool>,
+    search_task: Option<JoinHandle<SearchResult>>,
     layout: PanelLayout,
     focused: PanelId,
     drag: Option<DragState>,
@@ -284,6 +374,9 @@ impl App {
             search_editing: false,
             search_matches: Vec::new(),
             current_search_match: None,
+            search_gen: 0,
+            pending_search: None,
+            search_task: None,
             layout: PanelLayout::default_layout(),
             focused: PanelId::Runs,
             drag: None,
@@ -328,10 +421,15 @@ impl App {
             search_matches: &self.search_matches,
             current_search_match: self.current_search_match,
             status_message: self.status_message.as_deref(),
-            error_banner: self
-                .error_banner
-                .as_ref()
-                .map(|(_, message)| message.as_str()),
+            error_banner: match &self.source {
+                Source::GitHub(requests) => requests.backoff.as_ref().map(|b| b.message.as_str()),
+                Source::Demo(_) => None,
+            }
+            .or_else(|| {
+                self.error_banner
+                    .as_ref()
+                    .map(|(_, message)| message.as_str())
+            }),
             rate_limit_remaining: self.rate_limit.remaining,
             rate_limit_limit: self.rate_limit.limit,
             show_help: self.show_help,
@@ -450,13 +548,13 @@ impl App {
             match &self.source {
                 Source::Demo(demo) => {
                     let jump = finished && job.is_failed();
-                    let log = Arc::new(LogIndex::from_text(demo.log_for_job(job.id)));
+                    let log = IndexedLog::from_text(demo.log_for_job(job.id));
                     if finished {
                         self.cache_log(job.id, log.clone());
                     }
-                    self.set_log(log, jump);
+                    self.set_log(log.index, jump);
                 }
-                Source::GitHub(_) if finished => self.request_log(),
+                Source::GitHub(_) if finished => self.reload_log(),
                 Source::GitHub(_) => {}
             }
         }
@@ -481,8 +579,7 @@ impl App {
         self.log_scroll = 0;
         self.log_hscroll = 0;
         self.current_error = None;
-        self.current_search_match = None;
-        self.search_matches.clear();
+        self.reset_search_results();
         self.log_loading = false;
         self.request_log();
         self.dirty = true;
@@ -499,18 +596,18 @@ impl App {
             .position(|(id, _)| *id == selection.id)
             && let Some(entry) = self.log_cache.remove(index)
         {
-            let log = entry.1.clone();
+            let log = entry.1.index.clone();
             self.log_cache.push_back(entry);
             self.set_log(log, true);
             return;
         }
         match &mut self.source {
             Source::Demo(demo) => {
-                let log = Arc::new(LogIndex::from_text(demo.log_for_job(selection.id)));
+                let log = IndexedLog::from_text(demo.log_for_job(selection.id));
                 if !active {
                     self.cache_log(selection.id, log.clone());
                 }
-                self.set_log(log, true);
+                self.set_log(log.index, true);
             }
             Source::GitHub(requests) => {
                 if requests.in_flight != Some(Fetch::Log(selection)) {
@@ -522,18 +619,37 @@ impl App {
         }
     }
 
-    fn cache_log(&mut self, id: u64, log: Arc<LogIndex>) {
-        self.log_cache.retain(|(job_id, _)| *job_id != id);
-        if self.log_cache.len() == LOG_CACHE_SIZE {
-            self.log_cache.pop_front();
+    fn reload_log(&mut self) {
+        if let Some(selection) = self.job_selection() {
+            self.log_cache.retain(|(id, _)| *id != selection.id);
+            self.job_generation += 1;
+            self.request_log();
         }
-        self.log_cache.push_back((id, log));
+    }
+
+    fn cache_log(&mut self, id: u64, log: IndexedLog) {
+        self.log_cache.retain(|(job_id, _)| *job_id != id);
+        if log.cache_bytes <= LOG_CACHE_BYTES {
+            let mut bytes = log.cache_bytes;
+            bytes += self
+                .log_cache
+                .iter()
+                .map(|(_, entry)| entry.cache_bytes)
+                .sum::<usize>();
+            while self.log_cache.len() >= LOG_CACHE_SIZE || bytes > LOG_CACHE_BYTES {
+                let Some((_, entry)) = self.log_cache.pop_front() else {
+                    break;
+                };
+                bytes -= entry.cache_bytes;
+            }
+            self.log_cache.push_back((id, log));
+        }
     }
 
     fn set_log(&mut self, log: Arc<LogIndex>, jump_on_load: bool) {
         self.log = log;
         self.log_loading = false;
-        self.index_search();
+        self.index_search(false);
         if jump_on_load {
             self.log_scroll = 0;
             self.current_error = None;
@@ -549,8 +665,23 @@ impl App {
     }
 
     fn handle_app_event(&mut self, event: AppEvent) {
+        let cooling_down = event.retry_at.is_some();
         if let Source::GitHub(requests) = &mut self.source {
             requests.in_flight = None;
+            if let Some(until) = event.retry_at {
+                let remaining = until.saturating_duration_since(TokioInstant::now());
+                let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+                let reason = if event.rate_limit.remaining == Some(0) {
+                    "GitHub rate limit exhausted"
+                } else {
+                    "GitHub API cooldown"
+                };
+                requests.backoff = Some(Backoff {
+                    until,
+                    message: format!("{reason}. Requests paused for up to {seconds} s."),
+                });
+                self.dirty = true;
+            }
         }
         self.dirty |= self.rate_limit.remaining != event.rate_limit.remaining
             || self.rate_limit.limit != event.rate_limit.limit;
@@ -569,6 +700,9 @@ impl App {
                         }
                     }
                     Err(error) => {
+                        if cooling_down && let Source::GitHub(requests) = &mut self.source {
+                            requests.runs = true;
+                        }
                         self.set_error(
                             ErrorScope::Runs,
                             Some(format!("Could not load runs: {error:#}")),
@@ -583,6 +717,9 @@ impl App {
                     self.apply_jobs(jobs);
                 }
                 Err(error) => {
+                    if cooling_down && let Source::GitHub(requests) = &mut self.source {
+                        requests.jobs = Some(run);
+                    }
                     self.set_error(
                         ErrorScope::Jobs,
                         Some(format!("Could not load jobs: {error:#}")),
@@ -598,9 +735,13 @@ impl App {
                         if !self.jobs[self.selected_job].is_active() {
                             self.cache_log(job.id, log.clone());
                         }
-                        self.set_log(log, true);
+                        self.set_log(log.index, true);
                     }
                     Err(error) => {
+                        if cooling_down && let Source::GitHub(requests) = &mut self.source {
+                            requests.log = Some(job);
+                            self.log_loading = true;
+                        }
                         self.set_error(
                             ErrorScope::Log,
                             Some(format!("Could not load log: {error:#}")),
@@ -617,13 +758,12 @@ impl App {
         match &mut self.source {
             Source::Demo(_) => {
                 self.tick(Utc::now());
+                self.reload_log();
                 self.set_status(Some("Demo refreshed".into()));
             }
             Source::GitHub(requests) => {
                 requests.runs = requests.in_flight != Some(Fetch::Runs);
-                if self.log.is_empty() && !self.log_loading {
-                    self.request_log();
-                }
+                self.reload_log();
                 self.set_status(Some(REFRESHING.into()));
             }
         }
@@ -652,10 +792,16 @@ impl App {
 
     fn set_terminal_area(&mut self, area: Rect) {
         if self.terminal_area != area {
+            self.cancel_drag();
             self.terminal_area = area;
             self.clamp_log_scroll();
             self.dirty = true;
         }
+    }
+
+    fn resize(&mut self, width: u16, height: u16) {
+        self.cancel_drag();
+        self.set_terminal_area(Rect::new(0, 0, width, height));
     }
 
     fn panel_rect(&self, panel: PanelId) -> Rect {
@@ -711,7 +857,8 @@ impl App {
     }
 
     fn jump_to_error(&mut self, line: usize) {
-        self.scroll_log_to(line.saturating_sub(ERROR_CONTEXT));
+        let context = ERROR_CONTEXT.min(self.log_viewport_height().saturating_sub(1));
+        self.scroll_log_to(line.saturating_sub(context));
         self.current_error = Some(line);
     }
 
@@ -752,13 +899,56 @@ impl App {
         }
     }
 
-    fn index_search(&mut self) {
-        self.search_matches = if self.search_editing {
-            Vec::new()
-        } else {
-            self.log.search(&self.search_query)
-        };
+    fn reset_search_results(&mut self) {
+        self.search_gen += 1;
+        self.pending_search = None;
+        self.search_matches.clear();
         self.current_search_match = None;
+    }
+
+    fn index_search(&mut self, jump: bool) {
+        self.reset_search_results();
+        if self.search_editing || self.search_query.is_empty() {
+            return;
+        }
+        if self.log.line_count() > BLOCKING_SEARCH_THRESHOLD
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            self.pending_search = Some(jump);
+            self.start_pending_search();
+        } else {
+            self.apply_search_result(SearchResult {
+                generation: self.search_gen,
+                matches: self.log.search(&self.search_query),
+                jump,
+            });
+        }
+    }
+
+    fn start_pending_search(&mut self) {
+        // A running blocking task cannot be cancelled. Keep only the latest request queued.
+        if self.search_task.is_none()
+            && let Some(jump) = self.pending_search.take()
+        {
+            let log = self.log.clone();
+            let query = self.search_query.clone();
+            let generation = self.search_gen;
+            self.search_task = Some(tokio::task::spawn_blocking(move || SearchResult {
+                generation,
+                matches: log.search(&query),
+                jump,
+            }));
+        }
+    }
+
+    fn apply_search_result(&mut self, result: SearchResult) {
+        if result.generation == self.search_gen {
+            self.search_matches = result.matches;
+            if result.jump {
+                self.navigate_log_match(true);
+            }
+            self.dirty = true;
+        }
     }
 
     fn select_search_match(&mut self, index: usize) {
@@ -771,8 +961,7 @@ impl App {
         self.dirty |= self.search_editing || !self.search_query.is_empty();
         self.search_editing = false;
         self.search_query.clear();
-        self.search_matches.clear();
-        self.current_search_match = None;
+        self.reset_search_results();
     }
 
     fn handle_search_key(&mut self, key: KeyEvent) {
@@ -780,10 +969,7 @@ impl App {
             KeyCode::Esc => self.clear_search(),
             KeyCode::Enter => {
                 self.search_editing = false;
-                self.index_search();
-                if !self.search_query.is_empty() {
-                    self.navigate_log_match(true);
-                }
+                self.index_search(true);
                 self.dirty = true;
             }
             KeyCode::Backspace => self.dirty |= self.search_query.pop().is_some(),
@@ -843,6 +1029,9 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        if key.code == KeyCode::Esc {
+            self.cancel_drag();
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('c') {
             return true;
@@ -856,8 +1045,7 @@ impl App {
         }
         if self.show_help {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
-                self.show_help = false;
-                self.dirty = true;
+                self.toggle_help();
             }
             return false;
         }
@@ -887,7 +1075,7 @@ impl App {
             KeyCode::Char('/') => {
                 self.focus(PanelId::Logs);
                 self.search_editing = true;
-                self.index_search();
+                self.reset_search_results();
                 self.dirty = true;
             }
             KeyCode::Esc => self.clear_search(),
@@ -905,33 +1093,54 @@ impl App {
                     .swap_panels(self.focused, self.adjacent_panel(true));
                 self.layout_changed(format!("Moved {}", self.focused.title()));
             }
-            KeyCode::Char('?') => {
-                self.show_help = true;
-                self.dirty = true;
-            }
+            KeyCode::Char('?') => self.toggle_help(),
             _ => {}
         }
         false
     }
 
     fn layout_changed(&mut self, message: String) {
-        self.drag = None;
+        self.cancel_drag();
         self.clamp_log_scroll();
         self.set_status(Some(message));
         self.dirty = true;
     }
 
+    fn cancel_drag(&mut self) {
+        self.dirty |= self.drag.take().is_some();
+    }
+
+    fn toggle_help(&mut self) {
+        self.cancel_drag();
+        self.show_help = !self.show_help;
+        self.dirty = true;
+    }
+
     fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if matches!(
+            mouse.kind,
+            MouseEventKind::Down(button) | MouseEventKind::Drag(button) | MouseEventKind::Up(button)
+                if button != MouseButton::Left
+        ) {
+            self.cancel_drag();
+        }
         let (col, row) = (mouse.column, mouse.row);
         let workspace = workspace_area(self.terminal_area);
         let panel = self.layout.panel_at(workspace, col, row);
         if self.show_help {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                self.show_help = false;
-                self.dirty = true;
+                self.toggle_help();
             }
             return;
         }
+        let drop_target = |app: &Self, source| {
+            panel.filter(|&target| target != source).map(|target| {
+                (
+                    target,
+                    app.layout.drop_zone_for(app.panel_rect(target), col, row),
+                )
+            })
+        };
 
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -950,16 +1159,9 @@ impl App {
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(drag) = self.drag {
-                    let hover_target =
-                        panel.filter(|&target| target != drag.source).map(|target| {
-                            (
-                                target,
-                                self.layout.drop_zone_for(self.panel_rect(target), col, row),
-                            )
-                        });
                     let updated = DragState {
                         cursor: (col, row),
-                        hover_target,
+                        hover_target: drop_target(self, drag.source),
                         ..drag
                     };
                     self.dirty |= drag != updated;
@@ -969,7 +1171,7 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => {
                 if let Some(drag) = self.drag.take() {
                     self.dirty = true;
-                    if let Some((target, zone)) = drag.hover_target
+                    if let Some((target, zone)) = drop_target(self, drag.source)
                         && self.layout.move_panel(drag.source, target, zone)
                     {
                         self.layout_changed(format!("Moved {}", drag.source.title()));
@@ -1036,19 +1238,123 @@ pub async fn run_github(client: GitHubClient, poll_secs: u64) -> Result<()> {
     result
 }
 
+fn terminal_input() -> io::Result<mpsc::Receiver<io::Result<Event>>> {
+    let (send, receive) = mpsc::channel(32);
+    // Crossterm 0.28 can spin inside poll_next itself on EOF/EIO. Keep that poll
+    // off the terminal owner and off Tokio's workers so either can still shut down.
+    std::thread::Builder::new()
+        .name("terminal-input".into())
+        .spawn(move || {
+            futures::executor::block_on(async {
+                let mut events = EventStream::new();
+                loop {
+                    let event = tokio::select! {
+                        biased;
+                        () = send.closed() => break,
+                        event = events.next() => event,
+                    };
+                    let Some(event) = event else { break };
+                    let failed = event.is_err();
+                    if send.send(event).await.is_err() || failed {
+                        break;
+                    }
+                }
+            });
+        })?;
+    Ok(receive)
+}
+
+#[cfg(unix)]
+struct TerminalShutdown {
+    input: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl TerminalShutdown {
+    fn new() -> io::Result<Self> {
+        use std::{io::IsTerminal, os::fd::AsFd};
+        use tokio::{
+            io::{Interest, unix::AsyncFd},
+            signal::unix::{SignalKind, signal},
+        };
+
+        let terminate = signal(SignalKind::terminate())?;
+        let hangup = signal(SignalKind::hangup())?;
+        let interrupt = signal(SignalKind::interrupt())?;
+        let stdin = io::stdin();
+        // Match Crossterm's tty selection, including when stdin is redirected.
+        let fd = if stdin.is_terminal() {
+            stdin.as_fd().try_clone_to_owned()?
+        } else {
+            std::fs::File::open("/dev/tty")?.into()
+        };
+        // SAFETY: AsyncFd owns the OwnedFd, so its descriptor stays open and
+        // unchanged throughout the registration.
+        let input = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+            .map_err(|error| error.into_parts().1)?;
+        Ok(Self {
+            input,
+            terminate,
+            hangup,
+            interrupt,
+        })
+    }
+
+    async fn wait(&mut self) -> io::Result<()> {
+        let input = &self.input;
+        tokio::select! {
+            _ = self.terminate.recv() => Ok(()),
+            _ = self.hangup.recv() => Ok(()),
+            _ = self.interrupt.recv() => Ok(()),
+            result = async {
+                loop {
+                    use tokio::io::Interest;
+                    let mut ready = input.ready(Interest::READABLE | Interest::ERROR).await?;
+                    if ready.ready().is_read_closed() || ready.ready().is_error() {
+                        return Ok(());
+                    }
+                    // Crossterm owns the reads. Ignore ordinary keystroke readiness.
+                    ready.clear_ready();
+                }
+            } => result,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct TerminalShutdown;
+
+#[cfg(not(unix))]
+impl TerminalShutdown {
+    fn new() -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    async fn wait(&mut self) -> io::Result<()> {
+        pending().await
+    }
+}
+
 async fn run_terminal(
     mut app: App,
     mut replies: Option<mpsc::UnboundedReceiver<AppEvent>>,
     poll_interval: Duration,
 ) -> Result<()> {
+    let mut shutdown = TerminalShutdown::new().context("watching for terminal shutdown")?;
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let mut events = EventStream::new();
+    let mut events = terminal_input().context("starting terminal input reader")?;
     let mut tick = None;
     let mut poll_at = None;
 
     loop {
+        let mut retry_at = None;
         if let Source::GitHub(requests) = &mut app.source {
+            app.dirty |= requests.expire_backoff(TokioInstant::now());
+            retry_at = requests.backoff.as_ref().map(|b| b.until);
             requests.dispatch()?;
         }
         app.update_idle_mode();
@@ -1073,21 +1379,24 @@ async fn run_terminal(
         }
 
         tokio::select! {
-            input = events.next() => match input {
+            result = shutdown.wait() => {
+                result.context("watching terminal input")?;
+                break;
+            }
+            input = events.recv() => match input {
                 Some(Ok(Event::Key(key))) => {
                     if app.handle_key(key) {
                         break;
                     }
                 }
                 Some(Ok(Event::Mouse(mouse))) => app.handle_mouse(mouse),
-                Some(Ok(Event::Resize(width, height))) =>
-                    app.set_terminal_area(Rect::new(0, 0, width, height)),
+                Some(Ok(Event::Resize(width, height))) => app.resize(width, height),
                 Some(Ok(_)) => {}
                 Some(Err(error)) => return Err(error).context("reading terminal input"),
                 None => break,
             },
             () = wait_for_tick(&mut tick) => app.tick(Utc::now()),
-            () = wait_for_poll(poll_at) => {
+            () = wait_for_poll(poll_deadline(poll_at, retry_at)) => {
                 poll_at = None;
                 if let Source::GitHub(requests) = &mut app.source
                     && requests.in_flight != Some(Fetch::Runs)
@@ -1095,12 +1404,36 @@ async fn run_terminal(
                     requests.runs = true;
                 }
             }
+            () = wait_for_poll(retry_at) => {}
             reply = receive_reply(&mut replies) => {
                 app.handle_app_event(reply.context("GitHub worker stopped")?);
+            }
+            result = wait_for_search(&mut app.search_task) => {
+                app.search_task = None;
+                if let Ok(result) = result {
+                    app.apply_search_result(result);
+                }
+                app.start_pending_search();
             }
         }
     }
     Ok(())
+}
+
+fn poll_deadline(
+    poll_at: Option<TokioInstant>,
+    retry_at: Option<TokioInstant>,
+) -> Option<TokioInstant> {
+    poll_at.map(|at| retry_at.map_or(at, |retry| at.max(retry)))
+}
+
+async fn wait_for_search(
+    task: &mut Option<JoinHandle<SearchResult>>,
+) -> std::result::Result<SearchResult, tokio::task::JoinError> {
+    match task {
+        Some(task) => task.await,
+        None => pending().await,
+    }
 }
 
 async fn wait_for_tick(tick: &mut Option<Interval>) {
@@ -1292,11 +1625,93 @@ mod tests {
         assert_eq!(app.log_scroll, 64_206);
 
         for job_id in 0..LOG_CACHE_SIZE as u64 {
-            app.cache_log(job_id, Arc::default());
+            app.cache_log(job_id, IndexedLog::from_text(String::new()));
         }
         assert_eq!(app.log_cache.len(), LOG_CACHE_SIZE);
         assert_eq!(app.log_cache.front().unwrap().0, 0);
         assert_eq!(app.log_cache.back().unwrap().0, LOG_CACHE_SIZE as u64 - 1);
+    }
+
+    #[test]
+    fn first_error_is_visible_at_120_by_8_and_with_one_log_row() {
+        let mut app = demo();
+        app.resize(120, 8);
+        app.select_run(1);
+        let error = app.log.first_error().unwrap();
+        assert!((1..=3).contains(&app.log_viewport_height()));
+
+        for height in [8, 6, 0] {
+            app.resize(120, height);
+            app.scroll_log_to(0);
+            press(&mut app, KeyCode::Char('e'));
+            let rows = app.log_viewport_height();
+            assert_eq!(
+                app.log_scroll,
+                error - ERROR_CONTEXT.min(rows.saturating_sub(1))
+            );
+            if rows > 0 {
+                assert!(app.log.visible_slice(app.log_scroll, rows).contains(&error));
+            }
+        }
+        app.resize(120, 6);
+        assert_eq!(app.log_viewport_height(), 1);
+    }
+
+    #[test]
+    fn cached_jobs_evict_the_oldest_run_id() {
+        let mut cache = BTreeMap::new();
+        for id in (10..10 + JOBS_CACHE_SIZE as u64).rev() {
+            assert_eq!(cache_jobs(&mut cache, id, Arc::default()), None);
+        }
+        assert_eq!(cache_jobs(&mut cache, 20, Arc::default()), None);
+        assert_eq!(cache_jobs(&mut cache, 100, Arc::default()), Some(10));
+        assert_eq!(cache_jobs(&mut cache, 9, Arc::default()), Some(9));
+        assert_eq!(cache.len(), JOBS_CACHE_SIZE);
+        assert_eq!(cache.first_key_value().unwrap().0, &11);
+    }
+
+    #[test]
+    fn log_cache_accepts_exact_byte_budget_and_evicts_least_recently_used() {
+        let mut app = demo();
+        let id = app.job_selection().unwrap().id;
+        let entry = |cache_bytes| IndexedLog {
+            index: Arc::default(),
+            cache_bytes,
+        };
+        app.cache_log(id, entry(LOG_CACHE_BYTES / 2));
+        app.cache_log(1, entry(LOG_CACHE_BYTES / 2));
+        assert_eq!(app.log_cache.len(), 2);
+        app.request_log();
+        app.cache_log(2, entry(1));
+        assert_eq!(
+            app.log_cache.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [id, 2]
+        );
+        app.cache_log(id, entry(LOG_CACHE_BYTES + 1));
+        assert_eq!(app.log_cache.len(), 1);
+        assert_eq!(app.log_cache[0].0, 2);
+        app.cache_log(3, entry(LOG_CACHE_BYTES));
+        assert_eq!(app.log_cache.len(), 1);
+        assert_eq!(app.log_cache[0].0, 3);
+    }
+
+    #[test]
+    fn manual_refresh_replaces_cached_demo_log() {
+        let mut app = demo();
+        app.select_run(1);
+        let previous = app.log.clone();
+        let id = app.job_selection().unwrap().id;
+        press(&mut app, KeyCode::Char('r'));
+        assert!(!Arc::ptr_eq(&previous, &app.log));
+        assert!(Arc::ptr_eq(
+            &app.log,
+            &app.log_cache
+                .iter()
+                .find(|(job_id, _)| *job_id == id)
+                .unwrap()
+                .1
+                .index
+        ));
     }
 
     #[test]
@@ -1391,10 +1806,10 @@ mod tests {
         left_click(&mut app, runs.x + 3, runs.y);
         assert_eq!(app.drag.unwrap().source, PanelId::Runs);
         let (x, y) = (logs.right() - 1, logs.y + logs.height / 2);
-        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x, y);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), logs.x, y);
         assert_eq!(
             app.drag.unwrap().hover_target,
-            Some((PanelId::Logs, DropZone::Right))
+            Some((PanelId::Logs, DropZone::Left))
         );
         mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x, y);
         assert!(app.drag.is_none());
@@ -1408,6 +1823,57 @@ mod tests {
             app.panel_rect(PanelId::Runs).x
         );
         assert_eq!(app.status_message.as_deref(), Some("Moved Workflow Runs"));
+    }
+
+    #[test]
+    fn interrupted_drag_never_docks_on_a_later_mouse_up() {
+        let mut app = demo();
+        let runs = app.panel_rect(PanelId::Runs);
+        let logs = app.panel_rect(PanelId::Logs);
+        let (x, y) = (logs.right() - 1, logs.y + logs.height / 2);
+        let before = app.layout.compute_rects(workspace_area(app.terminal_area));
+        let start_drag = |app: &mut App| {
+            left_click(app, runs.x + 3, runs.y);
+            mouse(app, MouseEventKind::Drag(MouseButton::Left), x, y);
+            assert!(app.drag.unwrap().hover_target.is_some());
+        };
+        let assert_cancelled = |app: &mut App| {
+            assert!(app.drag.is_none());
+            mouse(app, MouseEventKind::Up(MouseButton::Left), x, y);
+            assert_eq!(
+                app.layout.compute_rects(workspace_area(app.terminal_area)),
+                before
+            );
+        };
+
+        start_drag(&mut app);
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::Char('?'));
+        assert_cancelled(&mut app);
+
+        start_drag(&mut app);
+        app.resize(BENCH_AREA.width, BENCH_AREA.height);
+        assert_cancelled(&mut app);
+
+        start_drag(&mut app);
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Esc);
+        assert_cancelled(&mut app);
+
+        for event in [
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::Drag(MouseButton::Middle),
+            MouseEventKind::Up(MouseButton::Right),
+        ] {
+            start_drag(&mut app);
+            mouse(&mut app, event, x, y);
+            assert_cancelled(&mut app);
+        }
+
+        // A release outside the workspace must ignore any earlier valid target.
+        start_drag(&mut app);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 0, 0);
+        assert_cancelled(&mut app);
     }
 
     #[test]
@@ -1496,6 +1962,7 @@ mod tests {
             app.handle_app_event(AppEvent {
                 result,
                 rate_limit: RateLimit::default(),
+                retry_at: None,
             });
         }
         fn dispatch(app: &mut App, rx: &mut mpsc::UnboundedReceiver<Fetch>) -> Fetch {
@@ -1563,14 +2030,294 @@ mod tests {
         assert!(app.has_active_work());
 
         // The first error is within the three-line context and the whole log fits on one page.
-        let log = Arc::new(LogIndex::from_text("setup\nerror: failure\n".into()));
+        let log = IndexedLog::from_text("setup\nerror: failure\n".into());
         send_result(&mut app, FetchResult::Log(selected_job, Ok(log.clone())));
         assert!(!app.log_loading);
-        assert!(Arc::ptr_eq(&app.log, &log));
+        assert!(Arc::ptr_eq(&app.log, &log.index));
         assert_eq!(app.log_scroll, 0);
         assert_eq!(app.current_error, Some(1));
         assert!(app.idle_mode);
         assert!(!app.has_active_work());
+    }
+
+    #[test]
+    fn manual_refresh_downloads_active_and_failed_final_logs_and_discards_older_reply() {
+        let now = fixed_time();
+        let demo = DemoCluster::new(now);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            Source::GitHub(GitHubRequests::new(tx)),
+            DEMO_REPO.into(),
+            now,
+        );
+        app.apply_runs(demo.runs().to_vec());
+        app.apply_jobs(demo.jobs_for_run(app.run_selection().unwrap().id).into());
+        app.select_job(app.jobs.iter().position(Job::is_active).unwrap());
+        let active = app.job_selection().unwrap();
+        let partial = IndexedLog::from_text("partially downloaded log".into());
+        app.set_log(partial.index.clone(), false);
+        let Source::GitHub(requests) = &mut app.source else {
+            unreachable!()
+        };
+        requests.in_flight = Some(Fetch::Log(active));
+
+        press(&mut app, KeyCode::Char('r'));
+        let refreshed = app.job_selection().unwrap();
+        assert_ne!(refreshed, active);
+        assert!(app.log_loading);
+        assert!(Arc::ptr_eq(&app.log, &partial.index));
+        app.handle_app_event(AppEvent {
+            result: FetchResult::Log(active, Ok(IndexedLog::from_text("obsolete".into()))),
+            rate_limit: RateLimit::default(),
+            retry_at: None,
+        });
+        assert!(Arc::ptr_eq(&app.log, &partial.index));
+        assert!(matches!(&app.source, Source::GitHub(requests) if requests.log == Some(refreshed)));
+
+        app.select_run(1);
+        app.apply_jobs(demo.jobs_for_run(app.run_selection().unwrap().id).into());
+        let failed = app.job_selection().unwrap();
+        assert!(app.jobs[app.selected_job].is_failed());
+        app.set_log(partial.index.clone(), false);
+        app.handle_app_event(AppEvent {
+            result: FetchResult::Log(failed, Err(anyhow::anyhow!("final log unavailable"))),
+            rate_limit: RateLimit::default(),
+            retry_at: None,
+        });
+        app.cache_log(failed.id, partial);
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.log_loading);
+        assert!(!app.log_cache.iter().any(|(id, _)| *id == failed.id));
+        assert!(
+            matches!(&app.source, Source::GitHub(requests) if requests.log == app.job_selection())
+        );
+    }
+
+    #[test]
+    fn cooldown_defers_queued_requests_and_periodic_polling_until_the_deadline() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            Source::GitHub(GitHubRequests::new(tx)),
+            DEMO_REPO.into(),
+            fixed_time(),
+        );
+        let start = TokioInstant::now();
+        let due = start + Duration::from_secs(5);
+        let until = start + Duration::from_secs(30);
+        app.handle_app_event(AppEvent {
+            result: FetchResult::Runs(Err(anyhow::anyhow!("HTTP 429"))),
+            rate_limit: RateLimit::default(),
+            retry_at: Some(until),
+        });
+        assert!(
+            app.ui_state()
+                .error_banner
+                .unwrap()
+                .contains("GitHub API cooldown")
+        );
+        assert_eq!(poll_deadline(Some(due), Some(until)), Some(until));
+        assert_eq!(poll_deadline(Some(until), Some(due)), Some(until));
+        assert_eq!(poll_deadline(None, Some(until)), None);
+        let Source::GitHub(requests) = &mut app.source else {
+            unreachable!()
+        };
+        assert!(!requests.expire_backoff(until - Duration::from_nanos(1)));
+        requests.dispatch().unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(requests.expire_backoff(until));
+        requests.dispatch().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Fetch::Runs);
+        assert!(!app.ui_state().error_banner.unwrap().contains("cooldown"));
+    }
+
+    #[tokio::test]
+    async fn large_search_ignores_stale_results_and_keeps_the_latest_query() {
+        let mut app = demo();
+        app.search_query = "exact".into();
+        app.set_log(
+            Arc::new(LogIndex::from_text(
+                "exact\n".repeat(BLOCKING_SEARCH_THRESHOLD),
+            )),
+            false,
+        );
+        assert!(app.search_task.is_none());
+        assert_eq!(app.search_matches.len(), BLOCKING_SEARCH_THRESHOLD);
+
+        app.search_query = "old".into();
+        app.set_log(
+            Arc::new(LogIndex::from_text(
+                "old\n".repeat(BLOCKING_SEARCH_THRESHOLD + 1),
+            )),
+            false,
+        );
+        assert!(app.search_matches.is_empty());
+        assert!(app.search_task.is_some());
+        press(&mut app, KeyCode::Esc);
+        app.search_query = "latest".into();
+        app.set_log(
+            Arc::new(LogIndex::from_text(
+                "latest\n".repeat(BLOCKING_SEARCH_THRESHOLD + 1),
+            )),
+            false,
+        );
+        app.index_search(true);
+        let old_result = app.search_task.take().unwrap().await.unwrap();
+        app.apply_search_result(old_result);
+        assert!(app.search_matches.is_empty());
+        app.start_pending_search();
+        let new_result = app.search_task.take().unwrap().await.unwrap();
+        app.apply_search_result(new_result);
+        assert_eq!(app.search_matches.len(), BLOCKING_SEARCH_THRESHOLD + 1);
+        assert_eq!(app.current_search_match, Some(0));
+    }
+
+    #[cfg(unix)]
+    const PTY_CASE: &str = "ACTIONS_TUI_TEST_PTY_CASE";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_pty_child() {
+        let Ok(case) = std::env::var(PTY_CASE) else {
+            return;
+        };
+        if case == "panic" {
+            let guard = TerminalGuard::enter().unwrap();
+            let panic = tokio::task::spawn_blocking(|| panic!("worker panic"))
+                .await
+                .unwrap_err();
+            assert!(panic.is_panic());
+            assert!(guard.active.load(Ordering::Acquire));
+            assert!(crossterm::terminal::is_raw_mode_enabled().unwrap());
+            println!("worker left terminal active");
+            assert!(panic::catch_unwind(|| panic!("owner panic")).is_err());
+            assert!(!guard.active.load(Ordering::Acquire));
+            assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
+        } else {
+            run_demo(None).await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn check_terminal_pty(case: &str) {
+        let output = std::process::Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import fcntl
+import os
+import pty
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+command, case, env_key = sys.argv[1:]
+input_master, input_slave = pty.openpty()
+output_master, output_slave = pty.openpty()
+fcntl.ioctl(output_slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+original = termios.tcgetattr(input_slave)
+recorded = bytearray()
+proc = subprocess.Popen(
+    [command, "--exact", "app::tests::terminal_pty_child", "--nocapture"],
+    stdin=input_slave, stdout=output_slave, stderr=output_slave,
+    start_new_session=True, env={**os.environ, env_key: case},
+)
+
+def read_output(timeout):
+    if select.select([output_master], [], [], timeout)[0]:
+        recorded.extend(os.read(output_master, 65536))
+        return True
+    return False
+
+def wait_for_output(text):
+    deadline = time.monotonic() + 3
+    while text not in recorded:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, (case, text, recorded[-4000:])
+        read_output(min(remaining, 0.05))
+
+try:
+    if case != "panic":
+        wait_for_output(b"Workflow Runs")
+        assert termios.tcgetattr(input_slave) != original
+        # Confirm the reader receives keystrokes and is running before shutdown.
+        os.write(input_master, b"?")
+        wait_for_output(b"Keyboard & Mouse")
+
+    started = time.monotonic()
+    if case == "disconnect":
+        # Disconnect stdin alone. The output PTY stays connected and the child
+        # has no controlling TTY that could deliver SIGHUP as a side effect.
+        os.close(input_master)
+        input_master = None
+    elif case != "panic":
+        proc.send_signal(getattr(signal, case))
+
+    deadline = started + 3
+    while proc.poll() is None:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, (case, "terminal failed to exit", recorded[-4000:])
+        read_output(min(remaining, 0.025))
+    while read_output(0):
+        pass
+
+    assert proc.returncode == 0, (case, proc.returncode, recorded[-4000:])
+    if case == "disconnect":
+        assert time.monotonic() - started < 1, (case, "slow disconnect")
+    else:
+        actual = termios.tcgetattr(input_slave)
+        # Darwin can set PENDIN when switching back to canonical mode without
+        # a keystroke. This bit tracks driver state, independent of settings.
+        for attrs in (actual, original):
+            attrs[3] &= ~getattr(termios, "PENDIN", 0)
+        assert actual == original, (case, "termios not restored", original, actual, recorded[-600:])
+    for code in (b"\x1b[?1000l", b"\x1b[?1049l"):
+        assert recorded.count(code) == 1, (case, code, recorded[-600:])
+    assert b"\x1b[?25h" in recorded[recorded.index(b"\x1b[?1049l"):], recorded[-600:]
+    if case == "panic":
+        assert recorded.index(b"worker left terminal active") < recorded.index(b"\x1b[?1000l")
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=3)
+    if input_master is not None:
+        os.close(input_master)
+    for fd in (input_slave, output_slave, output_master):
+        os.close(fd)
+"#,
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([case, PTY_CASE])
+            .output()
+            .expect("running isolated PTY test with python3");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exits_promptly_when_only_input_pty_disconnects() {
+        check_terminal_pty("disconnect");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn termination_signals_restore_the_pty() {
+        for signal in ["SIGTERM", "SIGHUP", "SIGINT"] {
+            check_terminal_pty(signal);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn caught_worker_panic_leaves_terminal_active_and_owner_panic_restores_it() {
+        check_terminal_pty("panic");
     }
 
     #[test]

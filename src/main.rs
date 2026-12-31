@@ -36,7 +36,10 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Cli::parse();
+    run(Cli::parse()).await
+}
+
+async fn run(args: Cli) -> Result<()> {
     if args.bench {
         println!("{}", app::run_bench()?);
         return Ok(());
@@ -44,13 +47,75 @@ async fn main() -> Result<()> {
     if args.demo {
         return app::run_demo(None).await;
     }
-    let Some(repo) = args.repo.or_else(github::detect_repo_from_git) else {
+    let repo = match args.repo {
+        Some(repo) => Some(repo),
+        None => github::detect_repo_from_git_async().await,
+    };
+    let Some(repo) = repo else {
         return app::run_demo(Some(
             "No GitHub repository detected. Running demo mode.".into(),
         ))
         .await;
     };
-    let token = github::resolve_token(args.token);
+    let token = github::resolve_token_async(args.token).await;
     let client = GitHubClient::new(repo, token).context("initializing GitHub Actions client")?;
     app::run_github(client, args.poll_secs).await
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn startup_discovery_child() {
+        let Ok(expected) = std::env::var("ACTIONS_TUI_TEST_STARTUP_ERROR") else {
+            return;
+        };
+        let args = Cli::try_parse_from(["actions-tui"]).unwrap();
+        let error = run(args).await.unwrap_err();
+        assert!(format!("{error:#}").contains(&expected));
+    }
+
+    #[test]
+    fn startup_discovers_git_and_gh_and_bounds_a_hanging_git() {
+        let output = std::process::Command::new("python3")
+            .args(["-c", r##"
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN")}
+    env["PATH"] = directory
+    git, gh = root / "git", root / "gh"
+    git.write_text("#!/bin/sh\nprintf 'https://github.com/acme/project.git\\n'\n")
+    # A multiline token exercises discovery and fails validation before any network I/O.
+    gh.write_text("#!/bin/sh\nprintf 'line one\\nline two\\n'\n")
+    for stub in (git, gh):
+        stub.chmod(0o700)
+
+    command = [sys.argv[1], "--exact", "tests::startup_discovery_child", "--nocapture"]
+
+    def run(expected):
+        env["ACTIONS_TUI_TEST_STARTUP_ERROR"] = expected
+        return subprocess.run(
+            command, env=env, start_new_session=True, stdin=subprocess.DEVNULL, timeout=4, check=True
+        )
+
+    run("invalid GitHub token header")
+    git.write_text("#!/bin/sh\nexec /bin/sleep 10\n")
+    run("watching for terminal shutdown")
+"##])
+            .arg(std::env::current_exe().unwrap())
+            .output()
+            .expect("running startup discovery test with python3");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

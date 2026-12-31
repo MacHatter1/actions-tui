@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use memchr::{memchr, memchr_iter, memchr2, memchr2_iter, memchr3_iter};
+use memchr::{memchr, memchr_iter, memchr2, memchr3_iter, memmem::Finder};
 
 /// An immutable index into one contiguous UTF-8 log.
 #[derive(Debug, Default, Clone)]
@@ -126,9 +126,8 @@ impl LogIndex {
 
         let query = query.to_lowercase();
         let ascii_query = query.is_ascii();
-        let needle = query.as_bytes();
-        let first = needle[0];
-        let upper = first.to_ascii_uppercase();
+        let finder = Finder::new(query.as_bytes());
+        let mut scratch = Vec::new();
         let mut matches = Vec::new();
 
         for idx in 0..self.line_count() {
@@ -136,19 +135,13 @@ impl LogIndex {
                 continue;
             };
             let found = if ascii_query && line.is_ascii() {
-                let mut bytes = line.as_bytes();
-                let mut found = false;
-                while let Some(last_start) = bytes.len().checked_sub(needle.len()) {
-                    let Some(offset) = memchr2(first, upper, &bytes[..=last_start]) else {
-                        break;
-                    };
-                    if bytes[offset..offset + needle.len()].eq_ignore_ascii_case(needle) {
-                        found = true;
-                        break;
-                    }
-                    bytes = &bytes[offset + 1..];
+                if line.len() < query.len() {
+                    continue;
                 }
-                found
+                scratch.clear();
+                scratch.extend_from_slice(line.as_bytes());
+                scratch.make_ascii_lowercase();
+                finder.find(&scratch).is_some()
             } else {
                 line.to_lowercase().contains(&query)
             };
@@ -274,15 +267,19 @@ fn classify(line: &[u8]) -> (bool, bool) {
         let after = &line[offset..];
         match line[offset] {
             b'#' => {
-                error |= after.starts_with(b"##[error]");
+                error |= strip_prefix_ignore_ascii_case(after, b"##[error]").is_some();
                 warning |= after.starts_with(b"##[warning]");
             }
             b':' => {
                 error |= ends_with_word(before, b"error") || ends_with_word(before, b"panic");
-                warning |= ends_with_word(before, b"warning");
+                warning |= before
+                    .strip_suffix(b"warning")
+                    .is_some_and(|head| !ends_with_word_byte(head));
             }
             b'[' => {
-                error |= after.starts_with(b"[E") && ends_with_word(before, b"error");
+                error |= strip_prefix_ignore_ascii_case(after, b"[error]").is_some()
+                    || (strip_prefix_ignore_ascii_case(after, b"[e").is_some()
+                        && ends_with_word(before, b"error"));
             }
             _ => unreachable!(),
         }
@@ -292,27 +289,42 @@ fn classify(line: &[u8]) -> (bool, bool) {
     }
 
     if !error {
-        error = memchr3_iter(b'F', b'A', b'T', line).any(|offset| {
+        error = line.iter().enumerate().any(|(offset, &byte)| {
+            let before = &line[..offset];
+            if ends_with_word_byte(before) {
+                return false;
+            }
             let tail = &line[offset..];
-            !ends_with_word_byte(&line[..offset])
-                && (starts_with_word(tail, b"FAILED")
-                    || starts_with_word(tail, b"FAIL")
-                    || starts_with_word(tail, b"FATAL")
-                    || starts_with_word(tail, b"AssertionError")
-                    || tail.starts_with(b"Traceback (most recent call last)"))
-        }) || memchr2_iter(b'p', b'P', line).any(|offset| {
-            let tail = &line[offset..];
-            !ends_with_word_byte(&line[..offset])
-                && (starts_with_word(tail, b"panicked at")
-                    || tail
-                        .strip_prefix(b"Process completed with exit code ")
-                        .is_some_and(nonzero_exit_code))
+            match byte.to_ascii_lowercase() {
+                b'f' => {
+                    starts_with_word(tail, b"fatal")
+                        || (starts_with_word(tail, b"failed") && !follows_zero_count(before))
+                        || strip_prefix_ignore_ascii_case(tail, b"fail").is_some_and(|rest| {
+                            matches!(rest.first(), None | Some(b':'))
+                                || rest.first().is_some_and(u8::is_ascii_whitespace)
+                        })
+                }
+                b'a' => starts_with_word(tail, b"assertionerror"),
+                b't' => starts_with_word(tail, b"traceback (most recent call last)"),
+                b'p' => {
+                    starts_with_word(tail, b"panicked at")
+                        || strip_prefix_ignore_ascii_case(
+                            tail,
+                            b"process completed with exit code ",
+                        )
+                        .is_some_and(nonzero_exit_code)
+                }
+                _ => false,
+            }
         });
     }
 
     if !warning {
         warning = memchr_iter(b'W', line).any(|offset| {
-            !ends_with_word_byte(&line[..offset]) && starts_with_word(&line[offset..], b"WARN")
+            !ends_with_word_byte(&line[..offset])
+                && line[offset..]
+                    .strip_prefix(b"WARN")
+                    .is_some_and(|tail| !tail.first().copied().is_some_and(is_word_byte))
         });
     }
 
@@ -328,15 +340,29 @@ fn ends_with_word_byte(bytes: &[u8]) -> bool {
 }
 
 fn ends_with_word(bytes: &[u8], word: &[u8]) -> bool {
-    bytes
-        .strip_suffix(word)
-        .is_some_and(|head| !ends_with_word_byte(head))
+    bytes.len().checked_sub(word.len()).is_some_and(|start| {
+        !ends_with_word_byte(&bytes[..start]) && bytes[start..].eq_ignore_ascii_case(word)
+    })
 }
 
 fn starts_with_word(bytes: &[u8], word: &[u8]) -> bool {
-    bytes
-        .strip_prefix(word)
+    strip_prefix_ignore_ascii_case(bytes, word)
         .is_some_and(|tail| !tail.first().copied().is_some_and(is_word_byte))
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(bytes: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let (head, tail) = bytes.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+fn follows_zero_count(before: &[u8]) -> bool {
+    let before = before.trim_ascii_end();
+    let zeros = before
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'0')
+        .count();
+    zeros > 0 && !ends_with_word_byte(&before[..before.len() - zeros])
 }
 
 fn nonzero_exit_code(tail: &[u8]) -> bool {
@@ -442,20 +468,32 @@ mod tests {
     fn detects_error_and_warning_signatures() {
         let errors = [
             "2026-12-31T10:11:12Z ##[error]step failed",
+            "##[ERROR]build did not complete",
             "\x1b[31merr\x1b[0mor: compilation failed",
+            "Error: boom",
+            "[ERROR] timeout",
+            "ERROR: bad",
             "error[E0123]: mismatched types",
+            "ErRoR[e0123]: mismatched types",
             "test example ... FAILED",
+            "test example ... failed",
             "FAIL module/package",
+            "--- FAIL: TestFoo",
+            "fail: TestFoo",
             "FAIL",
-            "AssertionError: expected true",
+            "assertionerror expected true",
             "Traceback (most recent call last):",
-            "panic: runtime error",
-            "thread 'main' panicked at src/main.rs:1",
-            "[FATAL] server stopped",
+            "traceback (most recent call last):",
+            "PANIC: runtime error",
+            "thread 'main' Panicked at src/main.rs:1",
+            "[fatal] server stopped",
             "Process completed with exit code 1.",
-            "Process completed with exit code -9.",
+            "process completed with exit code -9.",
             "Process completed with exit code +18446744073709551616.",
             "##[error] error: reason",
+            "10 failed; 0 ignored",
+            "0 passed; 1 failed",
+            "FAILED; 0 failed in a different suite",
         ];
         let warnings = [
             "##[warning]step warning",
@@ -464,11 +502,19 @@ mod tests {
             "WARN ##[warning] warning: repeated",
         ];
         let ordinary = [
+            "Process completed with exit code 0",
             "Process completed with exit code 0.",
             "Process completed with exit code -000.",
             "Process completed with exit code n/a",
             "Process completed with exit code 1xx",
             "terror: failures",
+            "0 failed",
+            "test result: ok. 1 passed; 0 FAILED; 0 ignored",
+            "00\tfailed",
+            "failover enabled",
+            "unfailing retry",
+            "failsafe enabled",
+            "fail-safe enabled",
             "prefailed FAILED_BUT_CONTINUED WARNING WARNS FATALLY FAILING",
             "Traceback settings",
         ];
@@ -525,6 +571,44 @@ mod tests {
         assert!(index.search("32m").is_empty());
         assert!(index.search("").is_empty());
         assert!(LogIndex::empty().search("crate").is_empty());
+    }
+
+    #[test]
+    fn searches_repeated_prefixes_without_quadratic_work() {
+        use std::process::Command;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        // Run the large fixture in a subprocess so a quadratic regression cannot stall CI.
+        const WORKER: &str = "ACTIONS_TUI_REPEATED_PREFIX_TEST";
+        if std::env::var_os(WORKER).is_none() {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "log_index::tests::searches_repeated_prefixes_without_quadratic_work",
+                ])
+                .env(WORKER, "1")
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "repeated-prefix search failed: {status}");
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    child.wait().unwrap();
+                    panic!("repeated-prefix search exceeded five seconds");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let prefix = "A".repeat(32_768);
+        let query = format!("{prefix}B");
+        let index = LogIndex::from_text(format!("{}\n{prefix}b\n\n{prefix}", prefix.repeat(8)));
+        assert_eq!(index.search(&query), [1]);
     }
 
     #[test]
