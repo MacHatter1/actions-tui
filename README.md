@@ -23,12 +23,17 @@ A native, pure-Rust terminal UI for GitHub Actions. Failed jobs open straight to
 
 ## Install
 
-Requires **Rust 1.91+** (edition 2024). Zero C/OpenSSL system libraries needed (`reqwest` uses `rustls`).
-
 ### With Cargo
 ```bash
-cargo install --git https://github.com/MacHatter1/actions-tui --locked
+# Compile from crates.io (requires Rust 1.91+, zero OpenSSL/C system libraries)
+cargo install actions-tui --locked
+
+# Or download the prebuilt binary in ~2s with cargo-binstall
+cargo binstall actions-tui
 ```
+
+### Prebuilt binaries
+Download an archive for macOS (Apple Silicon / Intel), Linux (`x86_64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/MacHatter1/actions-tui/releases) and place `actions-tui` on your `PATH`.
 
 ### From source
 ```bash
@@ -36,9 +41,6 @@ git clone https://github.com/MacHatter1/actions-tui.git
 cd actions-tui
 cargo install --path . --locked
 ```
-
-### Prebuilt binaries
-Download an archive for macOS (Apple Silicon / Intel), Linux (`x86_64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/MacHatter1/actions-tui/releases) and place `actions-tui` on your `PATH`.
 
 ---
 
