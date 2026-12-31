@@ -4,13 +4,13 @@
 
 **Stop alt-tabbing to GitHub and clicking through four pages just to see why CI failed.**
 
-A native, pure-Rust terminal cockpit for GitHub Actions — failed jobs open straight to the error, jobs move live on a Gantt waterfall, panels drag and dock anywhere, and CPU drops to 0% when idle.
+A native, pure-Rust terminal UI for GitHub Actions — failed jobs open straight to the error, jobs move live on a Gantt waterfall, panels drag and dock anywhere, and timers disarm when idle. No third-party account or SaaS required.
 
 <p>
-  <img alt="Rust 2024" src="https://img.shields.io/badge/rust-2024-orange?style=flat-square&logo=rust">
+  <img alt="Rust 1.88+" src="https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square&logo=rust">
   <img alt="Pure Rust TLS" src="https://img.shields.io/badge/TLS-rustls%20(no%20OpenSSL)-7cc7ff?style=flat-square">
-  <img alt="Page Render" src="https://img.shields.io/badge/96k%20log-0.18%20ms%2Fpage-6fd08c?style=flat-square">
-  <img alt="Idle CPU" src="https://img.shields.io/badge/idle%20CPU-0%25-b79cff?style=flat-square">
+  <img alt="Viewport Render" src="https://img.shields.io/badge/96k%20log%20render-0.18%20ms%2Fpage-6fd08c?style=flat-square">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-b79cff?style=flat-square">
 </p>
 
 </div>
@@ -21,106 +21,106 @@ A native, pure-Rust terminal cockpit for GitHub Actions — failed jobs open str
 
 ---
 
-## Why `actions-tui`?
+## Quick Start
 
-GitHub's Actions web UI works fine until you're in flow:
+Requires **Rust 1.88+** (edition 2024). Zero C/OpenSSL system libraries needed (`reqwest` uses `rustls`).
 
-- **The click tax:** push from your terminal → switch to browser → Actions tab → workflow → failed job → wait for the right step to expand → scroll past setup noise to the actual error.
-- **`Cmd+F` breaks on collapsed steps:** GitHub's virtualized DOM hides unexpanded groups, and opening raw logs dumps 96,000 unformatted lines into a browser tab.
-- **No pipeline overview:** flat links hide which jobs ran in parallel, which one is on the critical path, and how much time is left.
+```bash
+# 1. Try the interactive demo immediately (no GitHub token needed)
+cargo run --release --locked -- --demo
 
-`actions-tui` keeps the entire CI loop in one fast, keyboard-and-mouse-native terminal screen — **no account, no daemon, no browser, no OpenSSL**.
+# 2. Or install locally
+cargo install --path . --locked
+
+# 3. Monitor any GitHub repo (auto-detects git `origin` + `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`)
+actions-tui
+actions-tui --repo owner/name
+```
+
+**30-second demo tour:** Press `j` to open the failed 96,000-line job (auto-jumps to the first error) → `x` to expand the 3-row diagnostic card → `D` for the error drawer → `k` then `2` then `v` for the live Gantt waterfall → `Ctrl+K` to jump to any job or step → `?` for help → `q` to quit.
+
+> **Authentication:** Public repos work unauthenticated (subject to GitHub's 60 req/hr limit). For private repos or higher rate limits (5,000 req/hr), set `GITHUB_TOKEN` / `GH_TOKEN` (with `actions:read` / `repo` scope) or log in with `gh auth login`.
+
+---
+
+## Why not `gh run watch` or the Web UI?
+
+| Workflow | GitHub Web UI | `gh run watch` / `--log-failed` | `actions-tui` |
+| :--- | :--- | :--- | :--- |
+| **Find the actual error** | 4 clicks + expand steps; `Cmd+F` skips collapsed groups | Dumps raw text into scrollback | **Auto-jumps straight to the first error** with banner, `x` card, `D` drawer, and error minimap |
+| **Watch parallel jobs** | Flat list of links | Static text refresh | **Compact status tree + `v` live Gantt waterfall** with overlap & ETAs |
+| **96,000-line logs** | Raw log tab lags; virtualized DOM breaks browser search | Slow terminal scrollback | **Virtualized viewport (`0.18 ms/page`)**, linear-time search, foldable `##[group]` headers |
+| **Layout & ergonomics** | Fixed browser chrome | Single stream | **Drag-and-drop panels**, resizable splits, `z` zoom, `Ctrl+K` switcher |
 
 ---
 
 ## Highlights
 
-### 1. Failed Jobs Open Straight to the Error
-- **Instant jump (`0.04 µs`):** Selecting a failed job jumps directly to the first detected error with context (even inside a 96,000-line log).
-- **Zero-duplication triage:**
-  - `Run Details` pins a 1-row failure locator at the top (`e` / `Enter` jumps straight to it).
-  - `Log Viewer` pins a 1-row **Failure Banner** (`x` expands it to a 3-row diagnostic card with file path, source line, and carets; scrolling away auto-hides it while preserving your scroll anchor).
-  - Press **`D`** for a responsive **Error Index Drawer** (right-docked on wide terminals `≥ 85` cols, in-place top list on narrow panes) to live-preview every error before committing.
-- Press **`E`** to collapse the entire log down to error lines ± 3 lines of context, or **`y`** to copy the active error via OSC-52.
+### 1. Failure-First Triage
+- **Lands on the error:** Opening a failed job jumps directly to the first detected error with surrounding context.
+- **Layered without clutter:** `Run Details` pins a 1-row failure locator (`e`/`Enter` jumps), `Log Viewer` pins a 1-row **Failure Banner** (`x` toggles a 3-row diagnostic card with file path, source line, and carets), and **`D`** opens a responsive **Error Index Drawer** (right-docked when the Log Viewer pane is `≥ 85` columns wide, or in-place at the top on narrower panes).
+- **Focused debugging:** Press **`E`** for an errors-only view (±3 lines of context), **`/`** for fast case-insensitive search with inline match highlighting, **`y`** to copy the active error (OSC-52), or **`o`** to open the job in your browser.
 
-### 2. Live Pipeline Visibility (Compact Tree + Gantt Waterfall)
-- **Compact Status Tree (default):** Completed and queued jobs collapse to one row; active jobs show smooth 80-step fractional progress bars (`▏▎▍▌▋▊▉█`), live braille spinners, and remaining-time ETAs computed from recent run history.
-- **Live Gantt Waterfall (`v`):** Toggle a shared time-axis waterfall (`0s … 2m ▼ … 6m`) to see job parallelism, start offsets, live `▼` cursor, and amber over-estimate alerts at a glance.
-- **Click any step** (or hit **`Ctrl+K`**) to jump straight to that step's log section.
+### 2. Live Pipeline Visibility
+- **Compact Status Tree (default):** Completed and queued jobs collapse to one row; active jobs show smooth fractional progress bars, live spinners, and remaining-time ETAs estimated from recent run history.
+- **Live Gantt Waterfall (`v`):** Switch to a shared time-axis waterfall to see job parallelism, start offsets, live now-cursor, and over-estimate warnings. Click any expanded step — or press **`Ctrl+K`** — to jump straight to that step's logs.
 
 <p align="center">
   <img alt="actions-tui live Gantt waterfall view" src="assets/screenshot-waterfall.png" width="920">
 </p>
 
-### 3. Sub-Millisecond 96,000-Line Log Engine
-- **SIMD indexing (`memchr`):** Indexes 96,000 lines, errors, warnings, and nested `##[group]` sections in a single pass.
-- **Virtualized viewport + lazy ANSI:** Parses ANSI SGR colors and highlights exact search matches *only* for the ~40 visible rows — never allocates across the full log.
-- **Error & search minimap:** A 1-column right-edge track projects error ticks (red) and search matches (cyan) across the whole file.
-- **Sticky foldable `##[group]` headers:** Keeps the active command pinned at the top while you're 64,000 lines deep (`[` / `]` jump groups, `Enter` folds/unfolds, jumps auto-unfold ancestors).
-
-### 4. Grab Any Panel and Drop It Anywhere
-- **Mouse drag-and-drop:** Grab any panel's title bar and drop it on the Left, Right, Top, Bottom, or Center (swap) of any other panel — with a tinted `#17304A` drop preview that keeps underlying text readable.
-- **Draggable split borders & zoom:** Drag the seam between any two panels to resize (or use `H`/`J`/`K`/`L`), double-click a title bar (or press `z`) to zoom fullscreen, and your custom layout is atomically saved to `~/.config/actions-tui/layout.json`.
-
-### 5. Night Shift Palette, 0% Idle CPU & Zero Rate-Limit Waste
-- **Night Shift truecolor theme:** Layered dark surfaces (`#0E1117` recessed canvas vs `#141922` lit focused panel), `#7CC7FF` focus accent decoupled from `#B79CFF` running state, automatic 256-color fallback, plus `--theme auto` and `--theme light`.
-- **Genuine 0% idle CPU:** Once runs settle, all periodic tick timers disarm completely (`std::future::pending()`).
-- **Rate-limit friendly:** Uses `ETag` / `If-None-Match` conditional polling (GitHub `304 Not Modified` responses cost 0 quota), honors `Retry-After` and `x-ratelimit-reset`, and paginates runs with >100 jobs.
-- **Safe terminal cleanup:** Restores raw mode, mouse capture, alternate screen, and cursor cleanly on `q`, `Ctrl+C`, `SIGTERM`, `SIGHUP`, input PTY disconnect, or panic.
+### 3. Dockable Panels & Fast Log Engine
+- **Grab any panel and drop it anywhere:** Drag any panel's title bar to dock Left, Right, Top, Bottom, or Swap (with a tinted preview that keeps underlying text readable). Drag split borders (or press `H`/`J`/`K`/`L`) to resize, double-click a title bar or press `z` to zoom, and layouts persist atomically to `~/.config/actions-tui/layout.json`.
+- **Virtualized 96k-line logs:** Single-pass SIMD indexing (`memchr`), lazy ANSI color parsing on visible rows only, a right-edge error & search minimap, and sticky foldable `##[group]` headers (`[`/`]`/`Enter`).
+- **Gentle on CPU and GitHub's API:** Periodic timers disarm completely once runs settle, `ETag` / `If-None-Match` conditional polling avoids burning quota on `304 Not Modified`, rate-limit backoff respects `Retry-After` / `x-ratelimit-reset`, and jobs paginate past 100.
 
 ---
 
-## Performance
+## Benchmarks
 
-Measured with the built-in headless benchmark (`./target/release/actions-tui --bench`) on Apple Silicon against a realistic **96,000-line** GitHub Actions log with ANSI colors, error minimap, Failure Banner, and sticky group headers enabled:
+Measured with the built-in headless benchmark (`cargo run --release --locked -- --bench`) on Apple Silicon against a 96,000-line GitHub Actions log with ANSI colors, error minimap, Failure Banner, and sticky group headers enabled:
 
-| Metric | Result |
+| Stage | Measured (Apple Silicon, release) |
 | :--- | :--- |
-| Index 96,000 lines + groups + errors | **8.3 – 12.3 ms** (single pass) |
-| Jump to first error (line 64,210) | **0.04 µs** |
-| Full 120×40 frame render (200-frame avg) | **0.18 ms / page** |
-| Full 120×40 frame render (p99) | **0.25 ms / page** |
-| Idle CPU (all runs completed) | **0%** (timers disarmed) |
+| Single-pass log + group + error indexing (96,000 lines) | **8 – 12 ms** |
+| Full 120×40 viewport render (200-frame avg) | **0.18 ms / page** |
+| Full 120×40 viewport render (p99) | **0.25 ms / page** |
 
-Run it yourself on your own machine:
-```bash
-cargo run --release -- --bench
-```
+*(Network fetch latency depends on GitHub's API; indexing and viewport rendering run locally in memory.)*
 
 ---
 
-## Quick Start
+## Essential Controls
 
-### Build from source
-Requires Rust (edition 2024). Zero C/OpenSSL system libraries needed (`reqwest` uses `rustls`).
+| Key / Mouse | Action |
+| :--- | :--- |
+| `1`–`4` / `Tab` | Switch focused panel (Runs, Jobs, Logs, Details) |
+| `j` / `k` / Wheel | Navigate lists or scroll logs |
+| `e` / `n` / `N` | Jump to first / next / previous error (or search match) |
+| `x` / `D` / `E` | Toggle 3-row failure card / Error drawer / Errors-only filter |
+| `v` | Toggle Jobs between Compact Tree and Live Gantt Waterfall |
+| `Ctrl+K` / `/` | Quick-switch jobs & steps / Search logs |
+| Drag title / border | Dock or swap panels / Resize split (`z` zooms, `R` resets) |
+| `?` / `q` | Full help overlay / Quit |
 
-```bash
-cargo build --release
-```
+<details>
+<summary><strong>Full Keyboard, Mouse &amp; CLI Reference</strong></summary>
 
-### Try the interactive demo (no GitHub token required)
-Includes a live simulated workflow with moving jobs/ETAs and a failed job carrying a 96,000-line Rust compiler log:
-
-```bash
-./target/release/actions-tui --demo
-```
-
-### Monitor a real GitHub Actions repository
-Run inside any Git repository with a GitHub `origin` remote, or pass `--repo` explicitly:
-
-```bash
-# Auto-detects current git repo + GITHUB_TOKEN / GH_TOKEN / `gh auth token`
-./target/release/actions-tui
-
-# Explicit repository
-./target/release/actions-tui --repo owner/name
-
-# Custom poll interval & theme
-./target/release/actions-tui --repo owner/name --poll-secs 3 --theme dark
-```
+### Additional Controls
+| Key / Mouse | Action |
+| :--- | :--- |
+| `PgUp` / `PgDn` / `Ctrl+U` / `Ctrl+D` | Page scroll logs |
+| `h` / `l` / `←` / `→` | Horizontal scroll logs (display-cell aware) |
+| `g` / `G` | Jump to top / bottom of logs |
+| `[` / `]` / `Enter` *(in Logs)* | Previous / next `##[group]` · Fold/unfold current group |
+| `w` / `t` / `f` | Toggle soft wrap / GitHub timestamps / follow (tail) mode |
+| `o` / `y` | Open run or job in browser / Copy active error or URL (OSC-52) |
+| Click expanded step | Jump directly to that step's log section |
+| `H` / `J` / `K` / `L` | Keyboard resize focused split |
+| Double-click title bar / `p` / `s` / `R` | Zoom panel / Cycle preset / Swap panel / Reset layout |
+| `r` | Force refresh (bypasses cached log) |
 
 ### CLI Options
-
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--repo <OWNER/NAME>` | git `origin` | Target GitHub repository (falls back to `--demo` if not in a GitHub repo) |
@@ -128,57 +128,18 @@ Run inside any Git repository with a GitHub `origin` remote, or pass `--repo` ex
 | `--demo` | off | Run with live simulated jobs and a 96,000-line failed job log |
 | `--bench` | off | Run the 96,000-line headless indexing & rendering benchmark and exit |
 | `--poll-secs <SECONDS>` | `5` | Polling interval while workflows/jobs are active |
-| `--theme <auto\|dark\|light>` | `dark` | Terminal color palette (`dark` uses Night Shift truecolor when supported) |
+| `--theme <auto\|dark\|light>` | `dark` | Terminal color palette (`dark` uses Night Shift truecolor when `COLORTERM` supports it) |
 
----
-
-## Controls
-
-### Navigation & Focus
-| Key / Mouse | Action |
-| :--- | :--- |
-| `1` `2` `3` `4` / `Tab` / `Shift+Tab` | Focus Runs, Jobs, Logs, or Details |
-| `j` / `k` / `↑` / `↓` / Mouse wheel | Move selection or scroll logs |
-| `PgUp` / `PgDn` / `Ctrl+U` / `Ctrl+D` | Page scroll logs |
-| `h` / `l` / `←` / `→` | Horizontal scroll logs (display-cell aware) |
-| `g` / `G` | Jump to top / bottom of logs |
-| `Ctrl+K` | Fuzzy Quick Switcher across jobs & steps (failures ranked first) |
-| `r` | Force refresh (bypasses cached log) |
-| `?` / `q` / `Ctrl+C` | Toggle help / Quit |
-
-### Failure Triage & Log Debugging
-| Key / Mouse | Action |
-| :--- | :--- |
-| `e` / `Enter` *(in Details)* | Jump straight to the first error |
-| `n` / `N` | Next / previous error (or next / previous search match) |
-| `x` | Toggle 1-row Failure Banner ↔ 3-row diagnostic card |
-| `D` | Toggle responsive Error Index Drawer (`j/k` preview, `Enter` jump, `Esc` restore) |
-| `E` | Toggle errors-only view (±3 lines of context) |
-| `/` | Case-insensitive log search (`Enter` apply, `Esc` clear) |
-| `[` / `]` / `Enter` *(in Logs)* | Previous / next `##[group]` · Fold/unfold current group |
-| `w` / `t` / `f` | Toggle soft wrap / GitHub timestamps / follow (tail) mode |
-| `o` / `y` | Open run or job in browser / Copy active error or URL (OSC-52) |
-| Click expanded step | Jump directly to that step's log section |
-
-### Panels & Layout
-| Key / Mouse | Action |
-| :--- | :--- |
-| `v` | Toggle Jobs panel between Compact Tree and Live Gantt Waterfall |
-| Drag panel title bar | Dock Left / Right / Top / Bottom or Swap with any panel |
-| Drag border seam / `H` `J` `K` `L` | Resize split ratios (persisted to `~/.config/actions-tui/layout.json`) |
-| `z` / Double-click title bar | Zoom focused panel fullscreen (`z` or `Esc` to restore) |
-| `p` / `s` / `R` | Cycle layout preset / Swap focused panel / Reset default layout |
+</details>
 
 ---
 
 ## Architecture
 
-Eight focused modules, zero external runtime dependencies:
-
 ```text
 src/
 ├── main.rs        # CLI flags, async git/gh discovery, --bench runner
-├── app.rs         # 0%-idle tokio event loop, mouse/key handlers, PTY/signal guards
+├── app.rs         # Event-driven tokio loop, mouse/key handlers, PTY/signal guards
 ├── ui.rs          # Night Shift palette, virtualized log renderer, waterfall, overlays
 ├── log_index.rs   # Single-pass SIMD memchr line/group/error index & linear search
 ├── layout.rs      # Binary split-tree docking, divider resize, atomic JSON persistence
@@ -186,3 +147,7 @@ src/
 ├── demo.rs        # Live workflow simulator & deterministic 96,000-line log generator
 └── types.rs       # Shared domain models and UI snapshot contract
 ```
+
+## License
+
+[MIT](LICENSE)

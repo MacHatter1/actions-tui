@@ -2,6 +2,8 @@
 name = "actions-tui"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+license = "MIT"
 description = "Blazing-fast pure-Rust TUI for tracking GitHub Actions builds and logs"
 
 [dependencies]
