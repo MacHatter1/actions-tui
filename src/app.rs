@@ -1,9 +1,12 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     fmt,
     future::pending,
-    io::{self, Stdout},
+    io::{self, IsTerminal, Stdout, Write},
     panic::{self, PanicHookInfo},
+    path::PathBuf,
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -26,7 +29,7 @@ use futures::StreamExt;
 use ratatui::{
     Terminal,
     backend::{CrosstermBackend, TestBackend},
-    layout::Rect,
+    layout::{Position, Rect},
 };
 use tokio::{
     sync::mpsc,
@@ -37,9 +40,9 @@ use tokio::{
 use crate::{
     demo::{DemoCluster, generate_96k_log},
     github::{GitHubClient, RateLimit},
-    layout::{DragState, PanelLayout},
+    layout::{DividerHandle, DragState, PanelLayout, SplitAxis},
     log_index::LogIndex,
-    types::{Job, PanelId, UiState, WorkflowRun, workspace_area},
+    types::{Job, ListHit, PanelId, ThemeMode, UiState, WorkflowRun, workspace_area},
     ui,
 };
 
@@ -49,6 +52,7 @@ const LOG_CACHE_SIZE: usize = 8;
 const LOG_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const BLOCKING_SEARCH_THRESHOLD: usize = 5_000;
 const ERROR_CONTEXT: usize = 3;
+const TITLE_DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const REFRESHING: &str = "Refreshing GitHub Actions";
 const BENCH_FRAMES: usize = 200;
 const BENCH_AREA: Rect = Rect::new(0, 0, 120, 40);
@@ -117,16 +121,22 @@ struct JobSelection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LogRequest {
+    job: JobSelection,
+    background: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fetch {
     Runs,
     Jobs(RunSelection),
-    Log(JobSelection),
+    Log(LogRequest),
 }
 
 enum FetchResult {
     Runs(Result<Option<Vec<WorkflowRun>>>),
     Jobs(RunSelection, Result<Arc<[Job]>>),
-    Log(JobSelection, Result<IndexedLog>),
+    Log(LogRequest, Result<IndexedLog>),
 }
 
 struct AppEvent {
@@ -210,14 +220,14 @@ async fn github_worker(
                 };
                 FetchResult::Jobs(run, result)
             }
-            Fetch::Log(job) => {
-                let result = match client.fetch_job_log(job.id).await {
+            Fetch::Log(request) => {
+                let result = match client.fetch_job_log(request.job.id).await {
                     Ok(text) => tokio::task::spawn_blocking(move || IndexedLog::from_text(text))
                         .await
                         .context("indexing job log"),
                     Err(error) => Err(error),
                 };
-                FetchResult::Log(job, result)
+                FetchResult::Log(request, result)
             }
         };
         let rate_limit = client.rate_limit();
@@ -240,7 +250,7 @@ struct GitHubRequests {
     in_flight: Option<Fetch>,
     runs: bool,
     jobs: Option<RunSelection>,
-    log: Option<JobSelection>,
+    log: Option<LogRequest>,
     backoff: Option<Backoff>,
 }
 
@@ -317,6 +327,7 @@ enum ErrorScope {
 pub struct App {
     source: Source,
     repo_label: String,
+    theme: ThemeMode,
     now: DateTime<Utc>,
     runs: Vec<WorkflowRun>,
     selected_run: usize,
@@ -329,6 +340,11 @@ pub struct App {
     log_scroll: usize,
     log_hscroll: usize,
     log_loading: bool,
+    errors_only: bool,
+    error_context_indices: Vec<usize>,
+    log_wrap: bool,
+    show_timestamps: bool,
+    follow_log: bool,
     current_error: Option<usize>,
     search_query: String,
     search_editing: bool,
@@ -338,13 +354,18 @@ pub struct App {
     pending_search: Option<bool>,
     search_task: Option<JoinHandle<SearchResult>>,
     layout: PanelLayout,
+    layout_path: Option<PathBuf>,
     focused: PanelId,
+    zoomed: Option<PanelId>,
     drag: Option<DragState>,
+    active_divider: Option<DividerHandle>,
+    last_title_click: Option<(PanelId, Instant)>,
     terminal_area: Rect,
     status_message: Option<String>,
     error_banner: Option<(ErrorScope, String)>,
     rate_limit: RateLimit,
     show_help: bool,
+    spinner_frame: usize,
     last_frame_us: u64,
     idle_mode: bool,
     dirty: bool,
@@ -355,6 +376,7 @@ impl App {
         Self {
             source,
             repo_label,
+            theme: ThemeMode::Auto,
             now,
             runs: Vec::new(),
             selected_run: 0,
@@ -367,6 +389,11 @@ impl App {
             log_scroll: 0,
             log_hscroll: 0,
             log_loading: false,
+            errors_only: false,
+            error_context_indices: Vec::new(),
+            log_wrap: false,
+            show_timestamps: false,
+            follow_log: false,
             current_error: None,
             search_query: String::new(),
             search_editing: false,
@@ -376,13 +403,18 @@ impl App {
             pending_search: None,
             search_task: None,
             layout: PanelLayout::default_layout(),
+            layout_path: None,
             focused: PanelId::Runs,
+            zoomed: None,
             drag: None,
+            active_divider: None,
+            last_title_click: None,
             terminal_area: Rect::default(),
             status_message: None,
             error_banner: None,
             rate_limit: RateLimit::default(),
             show_help: false,
+            spinner_frame: 0,
             last_frame_us: 0,
             idle_mode: false,
             dirty: true,
@@ -403,9 +435,12 @@ impl App {
             now: self.now,
             repo_label: &self.repo_label,
             is_demo: matches!(self.source, Source::Demo(_)),
+            theme: self.theme,
             layout: &self.layout,
+            zoomed: self.zoomed,
             focused: self.focused,
             drag: self.drag,
+            resize_active: self.active_divider.is_some(),
             runs: &self.runs,
             selected_run: self.selected_run,
             jobs: &self.jobs,
@@ -414,6 +449,12 @@ impl App {
             log_scroll: self.log_scroll,
             log_hscroll: self.log_hscroll,
             log_loading: self.log_loading,
+            errors_only: self.errors_only,
+            visible_log_indices: self.visible_log_indices(),
+            log_wrap: self.log_wrap,
+            show_timestamps: self.show_timestamps,
+            follow_log: self.follow_log,
+            spinner_frame: self.spinner_frame,
             search_query: &self.search_query,
             search_active: self.search_editing,
             search_matches: &self.search_matches,
@@ -452,7 +493,10 @@ impl App {
     }
 
     fn tick(&mut self, now: DateTime<Utc>) {
-        self.dirty |= self.now != now && self.active_runs_or_jobs();
+        if !self.idle_mode {
+            self.spinner_frame = self.spinner_frame.wrapping_add(1);
+            self.dirty = true;
+        }
         self.now = now;
         if let Source::Demo(demo) = &mut self.source
             && demo.tick(now)
@@ -574,6 +618,7 @@ impl App {
         self.set_error(ErrorScope::Log, None);
         self.set_status(None);
         self.log = Arc::default();
+        self.error_context_indices.clear();
         self.log_scroll = 0;
         self.log_hscroll = 0;
         self.current_error = None;
@@ -608,11 +653,37 @@ impl App {
                 self.set_log(log.index, true);
             }
             Source::GitHub(requests) => {
-                if requests.in_flight != Some(Fetch::Log(selection)) {
-                    requests.log = Some(selection);
+                let request = LogRequest {
+                    job: selection,
+                    background: false,
+                };
+                if requests.in_flight != Some(Fetch::Log(request)) {
+                    requests.log = Some(request);
                 }
                 self.dirty |= !self.log_loading;
                 self.log_loading = true;
+            }
+        }
+    }
+
+    fn poll_github(&mut self) {
+        let active_job = self
+            .jobs
+            .get(self.selected_job)
+            .filter(|job| job.is_active())
+            .and_then(|_| self.job_selection());
+        if let Source::GitHub(requests) = &mut self.source {
+            if requests.in_flight != Some(Fetch::Runs) {
+                requests.runs = true;
+            }
+            if requests.log.is_none()
+                && !matches!(requests.in_flight, Some(Fetch::Log(_)))
+                && let Some(job) = active_job
+            {
+                requests.log = Some(LogRequest {
+                    job,
+                    background: true,
+                });
             }
         }
     }
@@ -645,20 +716,28 @@ impl App {
     }
 
     fn set_log(&mut self, log: Arc<LogIndex>, jump_on_load: bool) {
+        let previous_line = self.log_line_at_offset();
         self.log = log;
+        if self.errors_only {
+            self.error_context_indices = self.log.error_context_lines(ERROR_CONTEXT);
+        }
         self.log_loading = false;
         self.index_search(false);
         if jump_on_load {
             self.log_scroll = 0;
             self.current_error = None;
-            if self.jobs.get(self.selected_job).is_some_and(Job::is_failed)
+            if !self.follow_log
+                && self.jobs.get(self.selected_job).is_some_and(Job::is_failed)
                 && self.log.first_error().is_some()
             {
                 self.jump_to_first_error();
             }
-        } else {
-            self.clamp_log_scroll();
+        } else if self.errors_only
+            && let Some(line) = previous_line
+        {
+            self.log_scroll = self.log_offset_for_line(line);
         }
+        self.clamp_log_scroll();
         self.dirty = true;
     }
 
@@ -724,21 +803,21 @@ impl App {
                     );
                 }
             },
-            FetchResult::Log(job, result) if self.job_selection() == Some(job) => {
+            FetchResult::Log(request, result) if self.job_selection() == Some(request.job) => {
                 self.log_loading = false;
                 self.dirty = true;
                 match result {
                     Ok(log) => {
                         self.set_error(ErrorScope::Log, None);
                         if !self.jobs[self.selected_job].is_active() {
-                            self.cache_log(job.id, log.clone());
+                            self.cache_log(request.job.id, log.clone());
                         }
-                        self.set_log(log.index, true);
+                        self.set_log(log.index, !request.background);
                     }
                     Err(error) => {
                         if cooling_down && let Source::GitHub(requests) = &mut self.source {
-                            requests.log = Some(job);
-                            self.log_loading = true;
+                            requests.log = Some(request);
+                            self.log_loading = !request.background;
                         }
                         self.set_error(
                             ErrorScope::Log,
@@ -790,7 +869,7 @@ impl App {
 
     fn set_terminal_area(&mut self, area: Rect) {
         if self.terminal_area != area {
-            self.cancel_drag();
+            self.cancel_pointer_action();
             self.terminal_area = area;
             self.clamp_log_scroll();
             self.dirty = true;
@@ -798,13 +877,13 @@ impl App {
     }
 
     fn resize(&mut self, width: u16, height: u16) {
-        self.cancel_drag();
+        self.cancel_pointer_action();
         self.set_terminal_area(Rect::new(0, 0, width, height));
     }
 
     fn panel_rect(&self, panel: PanelId) -> Rect {
         self.layout
-            .compute_rects(workspace_area(self.terminal_area))
+            .compute_rects_with_zoom(workspace_area(self.terminal_area), self.zoomed)
             .into_iter()
             .find_map(|(id, rect)| (id == panel).then_some(rect))
             .unwrap_or_default()
@@ -814,14 +893,50 @@ impl App {
         usize::from(self.panel_rect(PanelId::Logs).height.saturating_sub(2))
     }
 
+    fn visible_log_indices(&self) -> Option<&[usize]> {
+        self.errors_only.then_some(&self.error_context_indices)
+    }
+
+    fn log_line_at_offset(&self) -> Option<usize> {
+        match self.visible_log_indices() {
+            Some(indices) => indices.get(self.log_scroll).copied(),
+            None => (self.log_scroll < self.log.line_count()).then_some(self.log_scroll),
+        }
+    }
+
+    fn log_offset_for_line(&self, line: usize) -> usize {
+        self.visible_log_indices()
+            .map_or(line, |indices| indices.partition_point(|&item| item < line))
+    }
+
+    fn toggle_errors_only(&mut self) {
+        let line = self.log_line_at_offset().unwrap_or(0);
+        self.errors_only = !self.errors_only;
+        if self.errors_only {
+            self.error_context_indices = self.log.error_context_lines(ERROR_CONTEXT);
+        } else {
+            self.error_context_indices.clear();
+        }
+        self.log_scroll = self.log_offset_for_line(line);
+        self.clamp_log_scroll();
+        self.dirty = true;
+    }
+
+    fn last_log_page(&self) -> usize {
+        ui::last_log_page(self.panel_rect(PanelId::Logs), &self.ui_state())
+    }
+
     fn clamp_log_scroll(&mut self) {
-        self.log_scroll = self
-            .log
-            .clamp_scroll(self.log_scroll, self.log_viewport_height());
+        let last_page = self.last_log_page();
+        self.log_scroll = if self.follow_log {
+            last_page
+        } else {
+            self.log_scroll.min(last_page)
+        };
     }
 
     fn scroll_log_to(&mut self, offset: usize) {
-        let offset = self.log.clamp_scroll(offset, self.log_viewport_height());
+        let offset = offset.min(self.last_log_page());
         if self.log_scroll != offset {
             self.log_scroll = offset;
             self.current_error = None;
@@ -831,10 +946,24 @@ impl App {
     }
 
     fn scroll_log(&mut self, delta: isize) {
+        if delta < 0 {
+            self.set_follow_log(false);
+        }
         self.scroll_log_to(self.log_scroll.saturating_add_signed(delta));
     }
 
+    fn set_follow_log(&mut self, follow: bool) {
+        self.dirty |= self.follow_log != follow;
+        self.follow_log = follow;
+        if follow {
+            self.scroll_log_to(usize::MAX);
+        }
+    }
+
     fn scroll_log_horizontally(&mut self, delta: isize) {
+        if self.log_wrap {
+            return;
+        }
         let offset = self.log_hscroll.saturating_add_signed(delta);
         self.dirty |= self.log_hscroll != offset;
         self.log_hscroll = offset;
@@ -856,11 +985,12 @@ impl App {
 
     fn jump_to_error(&mut self, line: usize) {
         let context = ERROR_CONTEXT.min(self.log_viewport_height().saturating_sub(1));
-        self.scroll_log_to(line.saturating_sub(context));
+        self.scroll_log_to(self.log_offset_for_line(line).saturating_sub(context));
         self.current_error = Some(line);
     }
 
     fn navigate_log_match(&mut self, forward: bool) {
+        let current_line = self.log_line_at_offset().unwrap_or(self.log.line_count());
         if !self.search_query.is_empty() {
             let len = self.search_matches.len();
             if len > 0 {
@@ -869,25 +999,26 @@ impl App {
                     (Some(index), false) => index.checked_sub(1).unwrap_or(len - 1),
                     (None, true) => {
                         self.search_matches
-                            .partition_point(|&line| line < self.log_scroll)
+                            .partition_point(|&line| line < current_line)
                             % len
                     }
                     (None, false) => self
                         .search_matches
-                        .partition_point(|&line| line < self.log_scroll)
+                        .partition_point(|&line| line < current_line)
                         .checked_sub(1)
                         .unwrap_or(len - 1),
                 };
                 self.select_search_match(index);
             }
         } else {
-            let current = self.current_error.unwrap_or(self.log_scroll);
+            let current = self.current_error.unwrap_or(current_line);
             let line = if forward {
                 self.log.next_error_after(current)
             } else {
                 self.log.prev_error_before(current)
             };
             if let Some(line) = line {
+                self.set_follow_log(false);
                 self.jump_to_error(line);
                 self.set_status(Some(format!(
                     "Error at line {}",
@@ -952,9 +1083,20 @@ impl App {
     }
 
     fn select_search_match(&mut self, index: usize) {
-        self.scroll_log_to(self.search_matches[index]);
+        self.jump_to_log_line(self.search_matches[index]);
         self.dirty |= self.current_search_match != Some(index);
         self.current_search_match = Some(index);
+    }
+
+    fn jump_to_log_line(&mut self, line: usize) {
+        self.set_follow_log(false);
+        if self
+            .visible_log_indices()
+            .is_some_and(|indices| indices.binary_search(&line).is_err())
+        {
+            self.toggle_errors_only();
+        }
+        self.scroll_log_to(self.log_offset_for_line(line));
     }
 
     fn clear_search(&mut self) {
@@ -986,8 +1128,34 @@ impl App {
     }
 
     fn focus(&mut self, panel: PanelId) {
-        self.dirty |= self.focused != panel;
-        self.focused = panel;
+        if self.focused != panel {
+            self.focused = panel;
+            if self.zoomed.is_some() {
+                self.set_zoom(Some(panel));
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn set_zoom(&mut self, panel: Option<PanelId>) {
+        if self.zoomed != panel {
+            self.cancel_pointer_action();
+            self.zoomed = panel;
+            self.clamp_log_scroll();
+            self.dirty = true;
+        }
+    }
+
+    fn toggle_zoom(&mut self) {
+        self.set_zoom(self.zoomed.is_none().then_some(self.focused));
+    }
+
+    fn resize_focused_panel(&mut self, axis: SplitAxis, delta: f32) {
+        self.set_zoom(None);
+        self.cancel_pointer_action();
+        if self.layout.resize_panel(self.focused, axis, delta) {
+            self.layout_changed(format!("Resized {}", self.focused.title()));
+        }
     }
 
     fn adjacent_panel(&self, forward: bool) -> PanelId {
@@ -1030,7 +1198,7 @@ impl App {
             return false;
         }
         if key.code == KeyCode::Esc {
-            self.cancel_drag();
+            self.cancel_pointer_action();
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('c') {
@@ -1067,9 +1235,32 @@ impl App {
             KeyCode::PageUp => self.scroll_log(-page),
             KeyCode::Char('h') | KeyCode::Left => self.scroll_log_horizontally(-4),
             KeyCode::Char('l') | KeyCode::Right => self.scroll_log_horizontally(4),
-            KeyCode::Char('g') => self.scroll_log_to(0),
+            KeyCode::Char('g') => {
+                self.set_follow_log(false);
+                self.scroll_log_to(0);
+            }
             KeyCode::Char('G') => self.scroll_log_to(usize::MAX),
-            KeyCode::Char('e') => self.jump_to_first_error(),
+            KeyCode::Char('e') => {
+                self.set_follow_log(false);
+                self.jump_to_first_error();
+            }
+            KeyCode::Char('E') => self.toggle_errors_only(),
+            KeyCode::Char('w') => {
+                self.log_wrap = !self.log_wrap;
+                if self.log_wrap {
+                    self.log_hscroll = 0;
+                }
+                self.clamp_log_scroll();
+                self.dirty = true;
+            }
+            KeyCode::Char('t') => {
+                self.show_timestamps = !self.show_timestamps;
+                self.clamp_log_scroll();
+                self.dirty = true;
+            }
+            KeyCode::Char('f') => self.set_follow_log(!self.follow_log),
+            KeyCode::Char('o') => self.open_selected_url(),
+            KeyCode::Char('y') => self.copy_to_clipboard(),
             KeyCode::Char('n') => self.navigate_log_match(true),
             KeyCode::Char('N') => self.navigate_log_match(false),
             KeyCode::Char('/') => {
@@ -1078,17 +1269,26 @@ impl App {
                 self.reset_search_results();
                 self.dirty = true;
             }
+            KeyCode::Esc if self.zoomed.is_some() => self.set_zoom(None),
             KeyCode::Esc => self.clear_search(),
             KeyCode::Char('r') => self.refresh(),
+            KeyCode::Char('z') => self.toggle_zoom(),
+            KeyCode::Char('H') => self.resize_focused_panel(SplitAxis::Horizontal, -0.05),
+            KeyCode::Char('L') => self.resize_focused_panel(SplitAxis::Horizontal, 0.05),
+            KeyCode::Char('K') => self.resize_focused_panel(SplitAxis::Vertical, -0.05),
+            KeyCode::Char('J') => self.resize_focused_panel(SplitAxis::Vertical, 0.05),
             KeyCode::Char('p') => {
+                self.cancel_pointer_action();
                 self.layout.cycle_preset();
                 self.layout_changed("Changed layout preset".into());
             }
             KeyCode::Char('R') => {
+                self.cancel_pointer_action();
                 self.layout.reset();
                 self.layout_changed("Reset layout".into());
             }
             KeyCode::Char('s') => {
+                self.cancel_pointer_action();
                 self.layout
                     .swap_panels(self.focused, self.adjacent_panel(true));
                 self.layout_changed(format!("Moved {}", self.focused.title()));
@@ -1100,20 +1300,55 @@ impl App {
     }
 
     fn layout_changed(&mut self, message: String) {
-        self.cancel_drag();
+        self.persist_layout();
         self.clamp_log_scroll();
         self.set_status(Some(message));
         self.dirty = true;
     }
 
-    fn cancel_drag(&mut self) {
+    fn persist_layout(&self) {
+        if !cfg!(test)
+            && let Some(path) = &self.layout_path
+        {
+            let _ = self.layout.save_to_path(path);
+        }
+    }
+
+    fn finish_divider_resize(&mut self) {
+        if self.active_divider.take().is_some() {
+            self.persist_layout();
+            self.dirty = true;
+        }
+    }
+
+    fn cancel_pointer_action(&mut self) {
         self.dirty |= self.drag.take().is_some();
+        self.finish_divider_resize();
+        self.last_title_click = None;
     }
 
     fn toggle_help(&mut self) {
-        self.cancel_drag();
+        self.cancel_pointer_action();
         self.show_help = !self.show_help;
         self.dirty = true;
+    }
+
+    fn click_title(&mut self, panel: PanelId, cursor: (u16, u16), now: Instant) {
+        let previous = self.last_title_click.take();
+        self.focus(panel);
+        if previous.is_some_and(|(id, at)| id == panel && now - at <= TITLE_DOUBLE_CLICK) {
+            self.toggle_zoom();
+        } else {
+            self.last_title_click = Some((panel, now));
+            if self.zoomed.is_none() {
+                self.drag = Some(DragState {
+                    source: panel,
+                    cursor,
+                    hover_target: None,
+                });
+                self.dirty = true;
+            }
+        }
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
@@ -1122,64 +1357,85 @@ impl App {
             MouseEventKind::Down(button) | MouseEventKind::Drag(button) | MouseEventKind::Up(button)
                 if button != MouseButton::Left
         ) {
-            self.cancel_drag();
+            self.cancel_pointer_action();
         }
         let (col, row) = (mouse.column, mouse.row);
         let workspace = workspace_area(self.terminal_area);
-        let panel = self.layout.panel_at(workspace, col, row);
         if self.show_help {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                 self.toggle_help();
             }
             return;
         }
-        let drop_target = |app: &Self, source| {
-            panel.filter(|&target| target != source).map(|target| {
-                (
-                    target,
-                    app.layout.drop_zone_for(app.panel_rect(target), col, row),
-                )
-            })
+        let position = Position::new(col, row);
+        let panel = self
+            .layout
+            .compute_rects_with_zoom(workspace, self.zoomed)
+            .into_iter()
+            .find(|(_, rect)| rect.contains(position));
+        let drop_target = |layout: &PanelLayout, source| {
+            panel
+                .filter(|&(target, _)| target != source)
+                .map(|(target, rect)| (target, layout.drop_zone_for(rect, col, row)))
         };
 
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(title) = self.layout.title_bar_panel_at(workspace, col, row) {
-                    self.focus(title);
-                    self.drag = Some(DragState {
-                        source: title,
-                        cursor: (col, row),
-                        hover_target: None,
-                    });
-                    self.dirty = true;
-                } else if let Some(panel) = panel {
-                    self.focus(panel);
-                    self.select_at(panel, col, row);
+                self.dirty |= self.drag.take().is_some();
+                self.finish_divider_resize();
+                let title = if self.zoomed.is_none() {
+                    self.layout.title_bar_panel_at(workspace, col, row)
+                } else {
+                    panel.filter(|&(_, rect)| row == rect.y).map(|(id, _)| id)
+                };
+                if let Some(title) = title {
+                    self.click_title(title, (col, row), Instant::now());
+                } else {
+                    self.last_title_click = None;
+                    if self.zoomed.is_none()
+                        && let Some(handle) = self.layout.divider_at(workspace, col, row)
+                    {
+                        self.active_divider = Some(handle);
+                        self.dirty = true;
+                    } else if let Some((panel, rect)) = panel {
+                        self.focus(panel);
+                        self.select_at(panel, rect, col, row);
+                    }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some(drag) = self.drag {
+                if let Some(handle) = &self.active_divider {
+                    if self.layout.resize_divider(handle, col, row) {
+                        self.clamp_log_scroll();
+                        self.dirty = true;
+                    }
+                } else if let Some(drag) = self.drag {
                     let updated = DragState {
                         cursor: (col, row),
-                        hover_target: drop_target(self, drag.source),
+                        hover_target: drop_target(&self.layout, drag.source),
                         ..drag
                     };
                     self.dirty |= drag != updated;
+                    if drag.cursor != updated.cursor {
+                        self.last_title_click = None;
+                    }
                     self.drag = Some(updated);
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                self.finish_divider_resize();
                 if let Some(drag) = self.drag.take() {
                     self.dirty = true;
-                    if let Some((target, zone)) = drop_target(self, drag.source)
+                    if let Some((target, zone)) = drop_target(&self.layout, drag.source)
                         && self.layout.move_panel(drag.source, target, zone)
                     {
+                        self.last_title_click = None;
                         self.layout_changed(format!("Moved {}", drag.source.title()));
                     }
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                if let Some(panel) = panel {
+                if let Some((panel, _)) = panel {
                     let step = if panel == PanelId::Logs { 3 } else { 1 };
                     let delta = if mouse.kind == MouseEventKind::ScrollUp {
                         -step
@@ -1193,18 +1449,169 @@ impl App {
         }
     }
 
-    fn select_at(&mut self, panel: PanelId, col: u16, row: u16) {
-        let Some(index) =
-            ui::item_index_at(panel, self.panel_rect(panel), col, row, &self.ui_state())
-        else {
-            return;
-        };
-        match panel {
-            PanelId::Runs => self.select_run(index),
-            PanelId::Jobs => self.select_job(index),
-            PanelId::Logs | PanelId::Details => {}
+    fn select_at(&mut self, panel: PanelId, rect: Rect, col: u16, row: u16) {
+        match ui::list_hit_at(panel, rect, col, row, &self.ui_state()) {
+            Some(ListHit::Run(index)) => self.select_run(index),
+            Some(ListHit::Job(index)) => self.select_job(index),
+            Some(ListHit::Step { job, step }) => self.jump_to_step(job, step),
+            None => {}
         }
     }
+
+    fn jump_to_step(&mut self, job: usize, step: usize) {
+        let Some(step) = self.jobs.get(job).and_then(|job| job.steps.get(step)) else {
+            return;
+        };
+        let name = &step.name;
+        if let Some(line) = self.log.find_step_line(name) {
+            let message = format!("Jumped to step '{name}' (line {})", line + 1);
+            self.focus(PanelId::Logs);
+            self.jump_to_log_line(line);
+            self.set_status(Some(message));
+        } else {
+            self.set_status(Some(format!("No log output found for step '{name}'")));
+        }
+    }
+
+    fn selected_url(&self) -> Option<&str> {
+        self.jobs
+            .get(self.selected_job)
+            .map(|job| job.html_url.as_str())
+            .filter(|url| !url.is_empty())
+            .or_else(|| {
+                self.runs
+                    .get(self.selected_run)
+                    .map(|run| run.html_url.as_str())
+                    .filter(|url| !url.is_empty())
+            })
+    }
+
+    fn open_selected_url(&mut self) {
+        let Some(url) = self.selected_url() else {
+            self.set_status(Some("No GitHub URL is available".into()));
+            return;
+        };
+        let Some(target) = browser_url(url) else {
+            self.set_status(Some("Only HTTP and HTTPS URLs can be opened".into()));
+            return;
+        };
+        let message = match open_browser(target.as_str()) {
+            Ok(()) => format!("Opened {url}"),
+            Err(error) => format!("Could not open browser: {error}"),
+        };
+        self.set_status(Some(message));
+    }
+
+    fn clipboard_text(&self) -> Option<Cow<'_, str>> {
+        if self.log.is_empty() {
+            return self.selected_url().map(Into::into);
+        }
+        let line = self
+            .log
+            .first_error()
+            .or_else(|| {
+                self.current_search_match
+                    .and_then(|index| self.search_matches.get(index).copied())
+            })
+            .or_else(|| self.log_line_at_offset())
+            .unwrap_or(self.log.line_count() - 1);
+        self.log.clean_line(line)
+    }
+
+    fn copy_to_clipboard(&mut self) {
+        let Some(text) = self.clipboard_text() else {
+            self.set_status(Some("No log line or GitHub URL to copy".into()));
+            return;
+        };
+        let mut stdout = io::stdout().lock();
+        if !stdout.is_terminal() {
+            self.set_status(Some("Clipboard copy needs a terminal".into()));
+            return;
+        }
+        let result = stdout
+            .write_all(encode_osc52(&text).as_bytes())
+            .and_then(|()| stdout.flush());
+        let message = match result {
+            Ok(()) => "Copied to clipboard".into(),
+            Err(error) => format!("Could not copy to clipboard: {error}"),
+        };
+        self.set_status(Some(message));
+    }
+}
+
+fn browser_url(text: &str) -> Option<reqwest::Url> {
+    if !(text.starts_with("https://") || text.starts_with("http://")) {
+        return None;
+    }
+    let url = reqwest::Url::parse(text).ok()?;
+    // Keep the URL safe inside the quoted argument used by Windows start.
+    (url.has_host() && !url.as_str().contains(['"', '\r', '\n'])).then_some(url)
+}
+
+fn open_browser(url: &str) -> io::Result<()> {
+    #[cfg(not(windows))]
+    let mut command = {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let mut command = Command::new(opener);
+        command.arg(url);
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+
+        let mut command = Command::new("cmd.exe");
+        // Expand the parsed URL inside quotes with delayed expansion disabled.
+        command
+            .args(["/D", "/V:OFF", "/C"])
+            .raw_arg(r#"start "" "%ACTIONS_TUI_OPEN_URL%""#)
+            .env("ACTIONS_TUI_OPEN_URL", url);
+        command
+    };
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::Builder::new()
+        .name("browser-opener".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })?;
+    Ok(())
+}
+
+fn encode_osc52(text: &str) -> String {
+    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut sequence = String::with_capacity(8 + text.len().div_ceil(3) * 4);
+    sequence.push_str("\x1b]52;c;");
+    for chunk in text.as_bytes().chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or_default();
+        let third = chunk.get(2).copied().unwrap_or_default();
+        sequence.push(char::from(BASE64[usize::from(first >> 2)]));
+        sequence.push(char::from(
+            BASE64[usize::from((first & 3) << 4 | second >> 4)],
+        ));
+        if chunk.len() > 1 {
+            sequence.push(char::from(
+                BASE64[usize::from((second & 15) << 2 | third >> 6)],
+            ));
+        } else {
+            sequence.push('=');
+        }
+        if chunk.len() > 2 {
+            sequence.push(char::from(BASE64[usize::from(third & 63)]));
+        } else {
+            sequence.push('=');
+        }
+    }
+    sequence.push('\x07');
+    sequence
 }
 
 fn count_with_commas(count: usize) -> String {
@@ -1215,15 +1622,15 @@ fn count_with_commas(count: usize) -> String {
     text
 }
 
-pub async fn run_demo(status: Option<String>) -> Result<()> {
+pub async fn run_demo(status: Option<String>, theme: ThemeMode) -> Result<()> {
     let mut app = App::demo(Utc::now());
     if status.is_some() {
         app.set_status(status);
     }
-    run_terminal(app, None, Duration::ZERO).await
+    run_terminal(app, None, Duration::ZERO, theme).await
 }
 
-pub async fn run_github(client: GitHubClient, poll_secs: u64) -> Result<()> {
+pub async fn run_github(client: GitHubClient, poll_secs: u64, theme: ThemeMode) -> Result<()> {
     let label = client.repo().to_string();
     let (commands, command_rx) = mpsc::unbounded_channel();
     let (events, event_rx) = mpsc::unbounded_channel();
@@ -1233,7 +1640,13 @@ pub async fn run_github(client: GitHubClient, poll_secs: u64) -> Result<()> {
         Utc::now(),
     );
     let worker = tokio::spawn(github_worker(client, command_rx, events));
-    let result = run_terminal(app, Some(event_rx), Duration::from_secs(poll_secs.max(1))).await;
+    let result = run_terminal(
+        app,
+        Some(event_rx),
+        Duration::from_secs(poll_secs.max(1)),
+        theme,
+    )
+    .await;
     worker.abort();
     result
 }
@@ -1342,10 +1755,22 @@ async fn run_terminal(
     mut app: App,
     mut replies: Option<mpsc::UnboundedReceiver<AppEvent>>,
     poll_interval: Duration,
+    theme: ThemeMode,
 ) -> Result<()> {
     let mut shutdown = TerminalShutdown::new().context("watching for terminal shutdown")?;
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    app.theme = theme;
+    if !cfg!(test) {
+        app.layout_path = PanelLayout::default_config_path();
+        if let Some(layout) = app
+            .layout_path
+            .as_deref()
+            .and_then(|path| PanelLayout::load_from_path(path).ok())
+        {
+            app.layout = layout;
+        }
+    }
     let mut events = terminal_input().context("starting terminal input reader")?;
     let mut tick = None;
     let mut poll_at = None;
@@ -1359,20 +1784,7 @@ async fn run_terminal(
         }
         app.update_idle_mode();
 
-        if app.idle_mode {
-            tick = None;
-        } else if tick.is_none() {
-            let period = Duration::from_secs(1);
-            let mut interval = time::interval_at(TokioInstant::now() + period, period);
-            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            tick = Some(interval);
-        }
-
-        if replies.is_none() || !app.active_runs_or_jobs() {
-            poll_at = None;
-        } else if poll_at.is_none() {
-            poll_at = TokioInstant::now().checked_add(poll_interval);
-        }
+        update_timers(&app, &mut tick, &mut poll_at, poll_interval);
 
         if app.dirty {
             draw_terminal(&mut terminal, &mut app)?;
@@ -1398,11 +1810,7 @@ async fn run_terminal(
             () = wait_for_tick(&mut tick) => app.tick(Utc::now()),
             () = wait_for_poll(poll_deadline(poll_at, retry_at)) => {
                 poll_at = None;
-                if let Source::GitHub(requests) = &mut app.source
-                    && requests.in_flight != Some(Fetch::Runs)
-                {
-                    requests.runs = true;
-                }
+                app.poll_github();
             }
             () = wait_for_poll(retry_at) => {}
             reply = receive_reply(&mut replies) => {
@@ -1417,7 +1825,30 @@ async fn run_terminal(
             }
         }
     }
+    app.finish_divider_resize();
     Ok(())
+}
+
+fn update_timers(
+    app: &App,
+    tick: &mut Option<Interval>,
+    poll_at: &mut Option<TokioInstant>,
+    poll_interval: Duration,
+) {
+    if app.idle_mode {
+        *tick = None;
+    } else if tick.is_none() {
+        let period = Duration::from_secs(1);
+        let mut interval = time::interval_at(TokioInstant::now() + period, period);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        *tick = Some(interval);
+    }
+
+    if !matches!(app.source, Source::GitHub(_)) || !app.active_runs_or_jobs() {
+        *poll_at = None;
+    } else if poll_at.is_none() {
+        *poll_at = TokioInstant::now().checked_add(poll_interval);
+    }
 }
 
 fn poll_deadline(
@@ -1594,6 +2025,13 @@ mod tests {
 
     fn left_click(app: &mut App, column: u16, row: u16) {
         mouse(app, MouseEventKind::Down(MouseButton::Left), column, row);
+    }
+
+    fn foreground_log(job: JobSelection) -> LogRequest {
+        LogRequest {
+            job,
+            background: false,
+        }
     }
 
     #[test]
@@ -1796,6 +2234,371 @@ mod tests {
     }
 
     #[test]
+    fn zoom_toggles_by_key_and_title_click_with_modal_escape_priority() {
+        let mut app = demo();
+        let workspace = workspace_area(app.terminal_area);
+        press(&mut app, KeyCode::Char('z'));
+        assert_eq!(app.ui_state().zoomed, Some(PanelId::Runs));
+        assert_eq!(app.panel_rect(PanelId::Runs), workspace);
+        assert_eq!(app.panel_rect(PanelId::Logs), Rect::ZERO);
+        press(&mut app, KeyCode::Char('z'));
+        assert_eq!(app.zoomed, None);
+
+        let click_title = |app: &mut App, rect: Rect| {
+            left_click(app, rect.x + 2, rect.y);
+            mouse(
+                app,
+                MouseEventKind::Up(MouseButton::Left),
+                rect.x + 2,
+                rect.y,
+            );
+        };
+        let jobs = app.panel_rect(PanelId::Jobs);
+        click_title(&mut app, jobs);
+        app.last_title_click = Some((
+            PanelId::Jobs,
+            Instant::now() - TITLE_DOUBLE_CLICK - Duration::from_millis(1),
+        ));
+        click_title(&mut app, jobs);
+        assert_eq!(app.zoomed, None);
+        left_click(&mut app, jobs.x + 2, jobs.y);
+        assert_eq!(app.zoomed, Some(PanelId::Jobs));
+        assert!(app.drag.is_none());
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            jobs.x + 2,
+            jobs.y,
+        );
+        click_title(&mut app, workspace);
+        click_title(&mut app, workspace);
+        assert_eq!(app.zoomed, None);
+
+        press(&mut app, KeyCode::Char('z'));
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.zoomed, Some(PanelId::Jobs));
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.zoomed, Some(PanelId::Logs));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.zoomed, None);
+
+        let now = Instant::now();
+        app.click_title(PanelId::Jobs, (jobs.x + 2, jobs.y), now);
+        app.click_title(
+            PanelId::Jobs,
+            (jobs.x + 2, jobs.y),
+            now + TITLE_DOUBLE_CLICK,
+        );
+        assert_eq!(app.zoomed, Some(PanelId::Jobs));
+    }
+
+    #[test]
+    fn divider_drag_resizes_and_keyboard_resizes_both_axes() {
+        let mut app = demo();
+        let runs = app.panel_rect(PanelId::Runs);
+        let jobs = app.panel_rect(PanelId::Jobs);
+        let (col, row) = (runs.right(), runs.y + 2);
+        left_click(&mut app, runs.x + 5, jobs.y);
+        assert!(app.active_divider.is_none());
+        assert_eq!(app.drag.unwrap().source, PanelId::Jobs);
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            runs.x + 5,
+            jobs.y,
+        );
+        left_click(&mut app, col, row);
+        assert!(app.ui_state().resize_active);
+        assert!(app.drag.is_none());
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            col + 12,
+            row,
+        );
+        assert_eq!(app.panel_rect(PanelId::Runs).right(), col + 12);
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            col + 12,
+            row,
+        );
+        assert!(!app.ui_state().resize_active);
+
+        app.focus(PanelId::Runs);
+        let resized = app.panel_rect(PanelId::Runs);
+        press(&mut app, KeyCode::Char('z'));
+        press(&mut app, KeyCode::Char('H'));
+        assert_eq!(app.zoomed, None);
+        assert!(app.panel_rect(PanelId::Runs).width < resized.width);
+        press(&mut app, KeyCode::Char('L'));
+        assert_eq!(app.panel_rect(PanelId::Runs).width, resized.width);
+        press(&mut app, KeyCode::Char('J'));
+        assert!(app.panel_rect(PanelId::Runs).height > resized.height);
+        press(&mut app, KeyCode::Char('K'));
+        assert_eq!(app.panel_rect(PanelId::Runs), resized);
+
+        for cancel in [
+            |app: &mut App| press(app, KeyCode::Esc),
+            |app: &mut App| {
+                press(app, KeyCode::Char('?'));
+                press(app, KeyCode::Esc);
+            },
+            |app: &mut App| app.resize(BENCH_AREA.width, BENCH_AREA.height),
+            |app: &mut App| mouse(app, MouseEventKind::Down(MouseButton::Right), 0, 0),
+        ] {
+            left_click(&mut app, resized.right(), row);
+            assert!(app.active_divider.is_some());
+            cancel(&mut app);
+            assert!(app.active_divider.is_none());
+            mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), col, row);
+            mouse(&mut app, MouseEventKind::Up(MouseButton::Left), col, row);
+            assert_eq!(app.panel_rect(PanelId::Runs), resized);
+        }
+    }
+
+    #[test]
+    fn filters_error_context_and_recalculates_scroll_on_new_logs() {
+        let mut app = demo();
+        app.resize(120, 8);
+        app.set_log(
+            Arc::new(LogIndex::from_text(format!(
+                "{}error: mid-log\n{}",
+                "line\n".repeat(10),
+                "line\n".repeat(20),
+            ))),
+            false,
+        );
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Char('E'));
+        assert!(app.ui_state().errors_only);
+        assert_eq!(
+            app.ui_state().visible_log_indices,
+            Some(&[7, 8, 9, 10, 11, 12, 13][..])
+        );
+        assert_eq!(app.log_scroll, 7 - app.log_viewport_height());
+
+        app.set_log(
+            Arc::new(LogIndex::from_text("error: at start\nline".into())),
+            false,
+        );
+        assert_eq!(app.ui_state().visible_log_indices, Some(&[0, 1][..]));
+        assert_eq!(app.log_scroll, 0);
+        app.set_log(Arc::new(LogIndex::from_text("no errors".into())), false);
+        assert_eq!(app.ui_state().visible_log_indices, Some(&[][..]));
+        app.resize(0, 0);
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.log_scroll, 0);
+        press(&mut app, KeyCode::Char('E'));
+        assert_eq!(app.ui_state().visible_log_indices, None);
+    }
+
+    #[test]
+    fn log_wrap_timestamps_and_follow_track_the_viewport() {
+        let mut app = demo();
+        app.focus(PanelId::Logs);
+        app.set_log(Arc::new(LogIndex::from_text("line\n".repeat(100))), false);
+        press(&mut app, KeyCode::Char('l'));
+        assert!(app.log_hscroll > 0);
+        press(&mut app, KeyCode::Char('w'));
+        assert!(app.ui_state().log_wrap);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.log_hscroll, 0);
+        press(&mut app, KeyCode::Char('w'));
+        assert!(!app.ui_state().log_wrap);
+        press(&mut app, KeyCode::Char('t'));
+        assert!(app.ui_state().show_timestamps);
+        press(&mut app, KeyCode::Char('t'));
+        assert!(!app.ui_state().show_timestamps);
+
+        let end = app.last_log_page();
+        for key in [
+            KeyCode::Char('k'),
+            KeyCode::Up,
+            KeyCode::PageUp,
+            KeyCode::Char('g'),
+        ] {
+            press(&mut app, KeyCode::Char('f'));
+            assert!(app.ui_state().follow_log);
+            assert_eq!(app.log_scroll, end);
+            press(&mut app, key);
+            assert!(!app.follow_log);
+            assert!(app.log_scroll < end);
+        }
+        press(&mut app, KeyCode::Char('f'));
+        assert!(!app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        assert!(!app.follow_log);
+        press(&mut app, KeyCode::Char('f'));
+        let logs = app.panel_rect(PanelId::Logs);
+        mouse(&mut app, MouseEventKind::ScrollUp, logs.x + 2, logs.y + 1);
+        assert!(!app.follow_log);
+        assert_eq!(app.log_scroll, end - 3);
+
+        press(&mut app, KeyCode::Char('f'));
+        app.set_log(Arc::new(LogIndex::from_text("line\n".repeat(200))), true);
+        assert_eq!(app.log_scroll, 200 - app.log_viewport_height());
+        app.set_log(
+            Arc::new(LogIndex::from_text(
+                "line\n".repeat(app.log_viewport_height()),
+            )),
+            false,
+        );
+        assert_eq!(app.log_scroll, 0);
+        press(&mut app, KeyCode::Up);
+        assert!(!app.follow_log);
+    }
+
+    #[test]
+    fn clicking_an_expanded_step_jumps_to_its_log_and_exits_follow() {
+        let mut app = demo();
+        let name = app.jobs[0].steps[0].name.clone();
+        let line = 33;
+        let target = format!(
+            "{}##[group]{name}\n{}",
+            "line\n".repeat(line),
+            "tail\n".repeat(50)
+        );
+        app.set_log(Arc::new(LogIndex::from_text(target)), false);
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Char('E'));
+        let jobs = app.panel_rect(PanelId::Jobs);
+        let x = jobs.x + 2;
+        let step_row = (jobs.y..jobs.bottom())
+            .find(|&y| {
+                ui::list_hit_at(PanelId::Jobs, jobs, x, y, &app.ui_state())
+                    == Some(ListHit::Step { job: 0, step: 0 })
+            })
+            .unwrap();
+        left_click(&mut app, x, step_row);
+        assert_eq!(app.focused, PanelId::Logs);
+        assert!(!app.follow_log);
+        assert!(!app.errors_only);
+        assert_eq!(app.log_scroll, line);
+        assert_eq!(
+            app.status_message,
+            Some(format!("Jumped to step '{name}' (line {})", line + 1))
+        );
+
+        app.set_log(Arc::default(), false);
+        left_click(&mut app, x, step_row);
+        assert_eq!(app.focused, PanelId::Jobs);
+        assert_eq!(
+            app.status_message,
+            Some(format!("No log output found for step '{name}'"))
+        );
+    }
+
+    #[test]
+    fn follow_displays_the_tail_with_wrapped_lines_and_filter_gaps() {
+        let mut app = demo();
+        app.resize(80, 15);
+        app.focus(PanelId::Logs);
+        let text = format!(
+            "error: early\n{}{}error: tail\nTAIL-LAST",
+            "long wrapped line ".repeat(12) + "\n",
+            "hidden\n".repeat(20),
+        );
+        app.set_log(Arc::new(LogIndex::from_text(text)), false);
+        press(&mut app, KeyCode::Char('E'));
+        press(&mut app, KeyCode::Char('w'));
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.log_scroll > 0);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 15)).unwrap();
+        let logs = app.panel_rect(PanelId::Logs);
+        let mut tail_is_visible = |app: &App| {
+            terminal
+                .draw(|frame| ui::render(frame, &app.ui_state()))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (logs.y..logs.bottom()).any(|y| {
+                (logs.x..logs.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("TAIL-LAST")
+            })
+        };
+        assert!(tail_is_visible(&app));
+
+        press(&mut app, KeyCode::Char('E'));
+        app.set_log(
+            Arc::new(LogIndex::from_text(format!(
+                "{} TAIL-LAST",
+                "long wrapped line ".repeat(40)
+            ))),
+            false,
+        );
+        assert_eq!(app.log_scroll, 0);
+        assert!(tail_is_visible(&app));
+        press(&mut app, KeyCode::Up);
+        assert!(!app.follow_log);
+        assert!(!tail_is_visible(&app));
+    }
+
+    #[test]
+    fn clipboard_prefers_error_then_match_then_current_line_or_url() {
+        let mut app = demo();
+        app.set_log(
+            Arc::new(LogIndex::from_text("setup\nerror: first\nprocess".into())),
+            false,
+        );
+        assert_eq!(app.clipboard_text().as_deref(), Some("error: first"));
+        app.set_log(
+            Arc::new(LogIndex::from_text("setup\nprocess".into())),
+            false,
+        );
+        assert_eq!(app.clipboard_text().as_deref(), Some("setup"));
+        app.search_query = "process".into();
+        app.index_search(true);
+        assert_eq!(app.clipboard_text().as_deref(), Some("process"));
+        app.set_log(Arc::default(), false);
+        assert_eq!(app.clipboard_text().as_deref(), app.selected_url());
+        assert_eq!(
+            app.selected_url(),
+            Some(app.jobs[app.selected_job].html_url.as_str())
+        );
+        app.jobs = Arc::default();
+        assert_eq!(
+            app.clipboard_text().as_deref(),
+            Some(app.runs[app.selected_run].html_url.as_str())
+        );
+    }
+
+    #[test]
+    fn encodes_osc52_and_validates_browser_url_schemes() {
+        for (plain, encoded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("🦀", "8J+mgA=="),
+        ] {
+            assert_eq!(encode_osc52(plain), format!("\x1b]52;c;{encoded}\x07"));
+        }
+        for url in [
+            "https://github.com/o/r?a=1&b=2",
+            "http://example.test/#fragment",
+        ] {
+            assert_eq!(
+                browser_url(url).as_ref().map(reqwest::Url::as_str),
+                Some(url)
+            );
+        }
+        for url in [
+            "https://",
+            "https:/// ",
+            "file:///tmp/foo",
+            "javascript:alert(1)",
+            "//example.test",
+            " http://example.test",
+        ] {
+            assert!(browser_url(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
     fn docks_runs_on_right_edge_of_logs_with_all_panels_preserved() {
         let mut app = demo();
         let ws = workspace_area(app.terminal_area);
@@ -1940,19 +2743,33 @@ mod tests {
         assert_eq!(app.log_scroll, 0);
     }
 
-    #[test]
-    fn demo_becomes_idle_at_completion_and_disarms_timers() {
+    #[tokio::test]
+    async fn demo_becomes_idle_at_completion_and_disarms_timers() {
         let mut app = demo();
+        let mut tick = None;
+        let mut poll_at = None;
+        let poll_interval = Duration::from_secs(5);
         let end = app.runs[0].run_started_at.unwrap() + chrono::Duration::seconds(360);
         app.select_run(1);
+        app.spinner_frame = usize::MAX;
         app.tick(end - chrono::Duration::seconds(1));
         assert!(app.has_active_work());
         assert!(!app.idle_mode);
+        assert_eq!(app.ui_state().spinner_frame, 0);
+        update_timers(&app, &mut tick, &mut poll_at, poll_interval);
+        assert!(tick.is_some());
+        assert!(poll_at.is_none());
         app.tick(end);
         assert!(!app.has_active_work());
         assert!(app.idle_mode);
-        assert!(wait_for_tick(&mut None).now_or_never().is_none());
-        assert!(wait_for_poll(None).now_or_never().is_none());
+        let frame = app.spinner_frame;
+        app.tick(end + chrono::Duration::seconds(1));
+        assert_eq!(app.spinner_frame, frame);
+        update_timers(&app, &mut tick, &mut poll_at, poll_interval);
+        assert!(tick.is_none());
+        assert!(poll_at.is_none());
+        assert!(wait_for_tick(&mut tick).now_or_never().is_none());
+        assert!(wait_for_poll(poll_at).now_or_never().is_none());
         assert!(receive_reply(&mut None).now_or_never().is_none());
     }
 
@@ -2012,13 +2829,13 @@ mod tests {
                 Ok(vec![failed_jobs[0].clone(), sibling].into()),
             ),
         );
-        let stale_job = app.job_selection().unwrap();
+        let stale_job = foreground_log(app.job_selection().unwrap());
         assert_eq!(dispatch(&mut app, &mut rx), Fetch::Log(stale_job));
         app.select_job(1);
         app.select_job(0);
-        let selected_job = app.job_selection().unwrap();
-        assert_eq!(stale_job.id, selected_job.id);
-        assert_ne!(stale_job.generation, selected_job.generation);
+        let selected_job = foreground_log(app.job_selection().unwrap());
+        assert_eq!(stale_job.job.id, selected_job.job.id);
+        assert_ne!(stale_job.job.generation, selected_job.job.generation);
         send_result(
             &mut app,
             FetchResult::Log(stale_job, Err(anyhow::anyhow!("stale error"))),
@@ -2053,7 +2870,7 @@ mod tests {
         app.apply_runs(demo.runs().to_vec());
         app.apply_jobs(demo.jobs_for_run(app.run_selection().unwrap().id).into());
         app.select_job(app.jobs.iter().position(Job::is_active).unwrap());
-        let active = app.job_selection().unwrap();
+        let active = foreground_log(app.job_selection().unwrap());
         let partial = IndexedLog::from_text("partially downloaded log".into());
         app.set_log(partial.index.clone(), false);
         let Source::GitHub(requests) = &mut app.source else {
@@ -2062,7 +2879,7 @@ mod tests {
         requests.in_flight = Some(Fetch::Log(active));
 
         press(&mut app, KeyCode::Char('r'));
-        let refreshed = app.job_selection().unwrap();
+        let refreshed = foreground_log(app.job_selection().unwrap());
         assert_ne!(refreshed, active);
         assert!(app.log_loading);
         assert!(Arc::ptr_eq(&app.log, &partial.index));
@@ -2080,7 +2897,10 @@ mod tests {
         assert!(app.jobs[app.selected_job].is_failed());
         app.set_log(partial.index.clone(), false);
         app.handle_app_event(AppEvent {
-            result: FetchResult::Log(failed, Err(anyhow::anyhow!("final log unavailable"))),
+            result: FetchResult::Log(
+                foreground_log(failed),
+                Err(anyhow::anyhow!("final log unavailable")),
+            ),
             rate_limit: RateLimit::default(),
             retry_at: None,
         });
@@ -2089,8 +2909,96 @@ mod tests {
         assert!(app.log_loading);
         assert!(!app.log_cache.iter().any(|(id, _)| *id == failed.id));
         assert!(
-            matches!(&app.source, Source::GitHub(requests) if requests.log == app.job_selection())
+            matches!(&app.source, Source::GitHub(requests) if requests.log == app.job_selection().map(foreground_log))
         );
+    }
+
+    #[tokio::test]
+    async fn periodic_log_refresh_preserves_scroll_and_deduplicates_requests() {
+        let now = fixed_time();
+        let demo = DemoCluster::new(now);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            Source::GitHub(GitHubRequests::new(tx)),
+            DEMO_REPO.into(),
+            now,
+        );
+        app.set_terminal_area(BENCH_AREA);
+        app.apply_runs(demo.runs().to_vec());
+        app.apply_jobs(demo.jobs_for_run(app.run_selection().unwrap().id).into());
+        app.select_job(app.jobs.iter().position(Job::is_active).unwrap());
+        let job = app.job_selection().unwrap();
+        let mut tick = None;
+        let mut poll_at = None;
+        let poll_interval = Duration::from_secs(5);
+        update_timers(&app, &mut tick, &mut poll_at, poll_interval);
+        assert!(tick.is_some() && poll_at.is_some());
+
+        app.poll_github();
+        assert!(
+            matches!(&app.source, Source::GitHub(requests) if requests.log == Some(foreground_log(job)))
+        );
+        let Source::GitHub(requests) = &mut app.source else {
+            unreachable!()
+        };
+        requests.log = None;
+        requests.in_flight = Some(Fetch::Log(foreground_log(job)));
+        app.poll_github();
+        assert!(matches!(&app.source, Source::GitHub(requests) if requests.log.is_none()));
+        app.handle_app_event(AppEvent {
+            result: FetchResult::Log(
+                foreground_log(job),
+                Ok(IndexedLog::from_text("line\n".repeat(90))),
+            ),
+            rate_limit: RateLimit::default(),
+            retry_at: None,
+        });
+        app.scroll_log_to(20);
+
+        let background = LogRequest {
+            job,
+            background: true,
+        };
+        for (follow, line_count) in [(false, 100), (true, 110)] {
+            app.set_follow_log(follow);
+            app.poll_github();
+            let Source::GitHub(requests) = &mut app.source else {
+                unreachable!()
+            };
+            assert!(requests.runs);
+            assert_eq!(requests.log.take(), Some(background));
+            requests.in_flight = Some(Fetch::Log(background));
+            assert!(!app.log_loading);
+            app.handle_app_event(AppEvent {
+                result: FetchResult::Log(
+                    background,
+                    Ok(IndexedLog::from_text("line\n".repeat(line_count))),
+                ),
+                rate_limit: RateLimit::default(),
+                retry_at: None,
+            });
+            assert_eq!(app.log.line_count(), line_count);
+            assert_eq!(
+                app.log_scroll,
+                if follow {
+                    line_count - app.log_viewport_height()
+                } else {
+                    20
+                }
+            );
+        }
+
+        let Source::GitHub(requests) = &mut app.source else {
+            unreachable!()
+        };
+        requests.runs = false;
+        requests.jobs = None;
+        app.runs.clear();
+        app.jobs = Arc::default();
+        app.update_idle_mode();
+        update_timers(&app, &mut tick, &mut poll_at, poll_interval);
+        assert!(app.idle_mode);
+        assert!(tick.is_none() && poll_at.is_none());
     }
 
     #[test]
@@ -2193,7 +3101,7 @@ mod tests {
             assert!(!guard.active.load(Ordering::Acquire));
             assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
         } else {
-            run_demo(None).await.unwrap();
+            run_demo(None, ThemeMode::Auto).await.unwrap();
         }
     }
 
