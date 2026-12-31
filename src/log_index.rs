@@ -1,7 +1,10 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ops::Range;
 
 use memchr::{memchr, memchr_iter, memchr2, memchr3_iter, memmem::Finder};
+
+use crate::types::{FailureSummary, LogGroup};
 
 /// An immutable index into one contiguous UTF-8 log.
 #[derive(Debug, Default, Clone)]
@@ -10,6 +13,7 @@ pub struct LogIndex {
     line_starts: Vec<usize>,
     error_lines: Vec<usize>,
     warning_lines: Vec<usize>,
+    groups: Vec<LogGroup>,
 }
 
 impl LogIndex {
@@ -23,6 +27,7 @@ impl LogIndex {
         }
 
         let mut start = 0;
+        let mut open_group: Option<LogGroup> = None;
         for end in memchr_iter(b'\n', index.raw.as_bytes()).chain(std::iter::once(index.raw.len()))
         {
             if start == index.raw.len() {
@@ -32,14 +37,40 @@ impl LogIndex {
             let idx = index.line_starts.len();
             index.line_starts.push(start);
             let line = clean(line_content(&index.raw[start..end]), false);
+            if let Some(title) = line.strip_prefix("##[group]") {
+                if let Some(mut group) = open_group.take() {
+                    group.end_line = idx - 1;
+                    index.groups.push(group);
+                }
+                open_group = Some(LogGroup {
+                    start_line: idx,
+                    end_line: idx,
+                    title: title.trim().to_owned(),
+                    error_count: 0,
+                });
+            }
+
             let (error, warning) = classify(line.as_bytes());
             if error {
                 index.error_lines.push(idx);
+                if let Some(group) = &mut open_group {
+                    group.error_count += 1;
+                }
             }
             if warning {
                 index.warning_lines.push(idx);
             }
+            if line.starts_with("##[endgroup]")
+                && let Some(mut group) = open_group.take()
+            {
+                group.end_line = idx;
+                index.groups.push(group);
+            }
             start = end + 1;
+        }
+        if let Some(mut group) = open_group {
+            group.end_line = index.line_count() - 1;
+            index.groups.push(group);
         }
         index
     }
@@ -105,12 +136,145 @@ impl LogIndex {
         start..start.saturating_add(height).min(self.line_count())
     }
 
+    pub fn groups(&self) -> &[LogGroup] {
+        &self.groups
+    }
+
+    pub fn group_containing(&self, line: usize) -> Option<&LogGroup> {
+        let next = self
+            .groups
+            .partition_point(|group| group.start_line <= line);
+        let group = self.groups.get(next.checked_sub(1)?)?;
+        (line <= group.end_line).then_some(group)
+    }
+
+    pub fn group_at_start(&self, line: usize) -> Option<&LogGroup> {
+        let position = self
+            .groups
+            .binary_search_by_key(&line, |group| group.start_line)
+            .ok()?;
+        self.groups.get(position)
+    }
+
+    /// Finds the first group start strictly after `current`, wrapping to the first group.
+    pub fn next_group_after(&self, current: usize) -> Option<usize> {
+        let next = self
+            .groups
+            .partition_point(|group| group.start_line <= current);
+        self.groups
+            .get(next)
+            .or_else(|| self.groups.first())
+            .map(|group| group.start_line)
+    }
+
+    /// Finds the last group start strictly before `current`, wrapping to the last group.
+    pub fn prev_group_before(&self, current: usize) -> Option<usize> {
+        let next = self
+            .groups
+            .partition_point(|group| group.start_line < current);
+        next.checked_sub(1)
+            .and_then(|prev| self.groups.get(prev))
+            .or_else(|| self.groups.last())
+            .map(|group| group.start_line)
+    }
+
+    /// Returns original line indices, keeping folded headers. An empty fold set skips allocation.
+    pub fn visible_lines_with_folds(&self, folded_starts: &HashSet<usize>) -> Vec<usize> {
+        let mut lines = Vec::new();
+        if folded_starts.is_empty() {
+            return lines;
+        }
+
+        let mut next = 0;
+        for group in &self.groups {
+            if folded_starts.contains(&group.start_line) {
+                lines.extend(next..=group.start_line);
+                next = group.end_line + 1;
+            }
+        }
+        lines.extend(next..self.line_count());
+        lines
+    }
+
     pub fn first_error(&self) -> Option<usize> {
         self.error_lines.first().copied()
     }
 
     pub fn error_lines(&self) -> &[usize] {
         &self.error_lines
+    }
+
+    /// Builds a summary from an indexed error and up to five following log lines.
+    pub fn failure_summary(&self, error_line: usize) -> Option<FailureSummary> {
+        const ERROR_MARKER: &str = "##[error]";
+        let line = self.clean_line(error_line)?;
+        if !self.is_error_line(error_line) {
+            return None;
+        }
+
+        let mut headline = line.trim();
+        if strip_prefix_ignore_ascii_case(headline.as_bytes(), ERROR_MARKER.as_bytes()).is_some() {
+            headline = headline[ERROR_MARKER.len()..].trim_start();
+        }
+        let mut code = None;
+        if let Some((kind, message)) = headline.split_once(':') {
+            if kind.eq_ignore_ascii_case("error") {
+                headline = message.trim();
+            } else if let Some((kind, rust_code)) =
+                kind.strip_suffix(']').and_then(|kind| kind.split_once('['))
+                && kind.eq_ignore_ascii_case("error")
+                && matches!(
+                    rust_code.as_bytes(),
+                    [b'E' | b'e', digits @ ..] if digits.len() == 4 && digits.iter().all(u8::is_ascii_digit)
+                )
+            {
+                code = Some(rust_code.to_owned());
+                headline = message.trim();
+            }
+        }
+        if headline.is_empty() {
+            return None;
+        }
+
+        let mut location = None;
+        let mut source_line = None;
+        let mut caret_line = None;
+        let mut first_context = None;
+        let end = error_line.saturating_add(6).min(self.line_count());
+        for idx in error_line + 1..end {
+            let line = self.clean_line(idx)?;
+            if location.is_none()
+                && let Some((_, path)) = line.split_once("--> ")
+                && !path.trim().is_empty()
+            {
+                location = Some(path.trim().to_owned());
+            }
+            if first_context.is_none() && !line.trim().is_empty() {
+                first_context = Some(line.clone());
+            }
+            if line.split_once('|').is_some_and(|(number, _)| {
+                let number = number.trim();
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            }) {
+                source_line.get_or_insert(line);
+            } else if line.contains("^^^") {
+                caret_line.get_or_insert(line);
+            }
+        }
+        let source_line = if location.is_some() {
+            source_line
+        } else {
+            first_context
+        };
+
+        Some(FailureSummary {
+            line: error_line,
+            code,
+            headline: headline.to_owned(),
+            location,
+            source_line: source_line.map(Cow::into_owned),
+            caret_line: caret_line.map(Cow::into_owned),
+        })
     }
 
     /// Returns sorted, unique line indices within `context` rows of any error.
@@ -758,6 +922,225 @@ mod tests {
         assert_eq!(index.error_context_lines(0), [1, 3, 7]);
         assert_eq!(index.error_context_lines(1), [0, 1, 2, 3, 4, 6, 7, 8]);
         assert_eq!(index.error_context_lines(2), (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn indexes_cleaned_group_markers_and_counts_errors_by_group() {
+        let index = LogIndex::from_text(
+            concat!(
+                "##[endgroup]\n",
+                "2026-12-31T10:11:12Z \x1b[32m##[group]  Prepare 🦀 \x1b[0m\r\n",
+                "warning: slow\n",
+                "##[error]setup failed\n",
+                "##[endgroup]\n",
+                "error: outside groups\n",
+                "##[group]\n",
+                "##[group]Compile\n",
+                "error[E0308]: mismatched types\n",
+                "test cleanup ... FAILED\n",
+            )
+            .into(),
+        );
+        assert_eq!(
+            index.groups(),
+            [
+                LogGroup {
+                    start_line: 1,
+                    end_line: 4,
+                    title: "Prepare 🦀".into(),
+                    error_count: 1,
+                },
+                LogGroup {
+                    start_line: 6,
+                    end_line: 6,
+                    title: String::new(),
+                    error_count: 0,
+                },
+                LogGroup {
+                    start_line: 7,
+                    end_line: 9,
+                    title: "Compile".into(),
+                    error_count: 2,
+                },
+            ]
+        );
+        assert_eq!(index.error_lines(), [3, 5, 8, 9]);
+        for group in index.groups() {
+            for line in group.start_line..=group.end_line {
+                assert_eq!(index.group_containing(line), Some(group));
+            }
+            assert_eq!(index.group_at_start(group.start_line), Some(group));
+        }
+        for line in [0, 5, 10, usize::MAX] {
+            assert_eq!(index.group_containing(line), None);
+            assert_eq!(index.group_at_start(line), None);
+        }
+        assert_eq!(index.group_at_start(4), None);
+        assert_eq!(index.group_at_start(8), None);
+    }
+
+    #[test]
+    fn navigates_group_starts_strictly_and_wraps() {
+        let index = LogIndex::from_text("intro\n##[group]One\n##[endgroup]\n##[group]Two".into());
+        assert_eq!(index.next_group_after(0), Some(1));
+        assert_eq!(index.next_group_after(1), Some(3));
+        assert_eq!(index.next_group_after(2), Some(3));
+        assert_eq!(index.next_group_after(3), Some(1));
+        assert_eq!(index.next_group_after(usize::MAX), Some(1));
+        assert_eq!(index.prev_group_before(0), Some(3));
+        assert_eq!(index.prev_group_before(1), Some(3));
+        assert_eq!(index.prev_group_before(2), Some(1));
+        assert_eq!(index.prev_group_before(3), Some(1));
+        assert_eq!(index.prev_group_before(usize::MAX), Some(3));
+
+        let single = LogIndex::from_text("##[group]One".into());
+        assert_eq!(single.next_group_after(0), Some(0));
+        assert_eq!(single.prev_group_before(0), Some(0));
+
+        let empty = LogIndex::empty();
+        assert!(empty.groups().is_empty());
+        assert_eq!(empty.group_containing(0), None);
+        assert_eq!(empty.group_at_start(0), None);
+        assert_eq!(empty.next_group_after(0), None);
+        assert_eq!(empty.prev_group_before(0), None);
+    }
+
+    #[test]
+    fn keeps_headers_and_original_line_numbers_when_folding() {
+        let index = LogIndex::from_text(
+            "intro\n##[group]One\nbody\n##[endgroup]\n##[group]Empty\n##[group]Two\nbody\n##[endgroup]\ncleanup"
+                .into(),
+        );
+        assert!(index.visible_lines_with_folds(&HashSet::new()).is_empty());
+        assert_eq!(
+            index.visible_lines_with_folds(&HashSet::from([1, 4, 5])),
+            [0, 1, 4, 5, 8]
+        );
+        assert_eq!(
+            index.visible_lines_with_folds(&HashSet::from([5])),
+            [0, 1, 2, 3, 4, 5, 8]
+        );
+        assert_eq!(
+            index.visible_lines_with_folds(&HashSet::from([2, usize::MAX])),
+            [0, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(
+            LogIndex::from_text("##[group]EOF\nbody".into())
+                .visible_lines_with_folds(&HashSet::from([0])),
+            [0]
+        );
+        assert!(
+            LogIndex::empty()
+                .visible_lines_with_folds(&HashSet::from([0]))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn summarizes_rust_diagnostics_from_cleaned_log_lines() {
+        let index = LogIndex::from_text(
+            concat!(
+                "2026-12-31T10:11:12Z ##[error] \x1b[31merror[E0308]\x1b[0m: mismatched types\r\n",
+                "  --> tests/fixtures/compile_fail/wrong_offset.rs:28:23  \n",
+                "   |\n",
+                "28 |     viewer.jump_to(offset);\n",
+                "29 |     let input = \"^^^\";\n",
+                "   |                    ^^^^^^ expected `usize`\n",
+            )
+            .into(),
+        );
+        assert_eq!(
+            index.failure_summary(0),
+            Some(FailureSummary {
+                line: 0,
+                code: Some("E0308".into()),
+                headline: "mismatched types".into(),
+                location: Some("tests/fixtures/compile_fail/wrong_offset.rs:28:23".into()),
+                source_line: Some("28 |     viewer.jump_to(offset);".into()),
+                caret_line: Some("   |                    ^^^^^^ expected `usize`".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn summarizes_generic_failures_with_real_context_within_five_lines() {
+        let index = LogIndex::from_text(
+            "##[error]  Process completed with exit code 1.\n\n \t\n  see runner output\n30 | later log text\n\n  --> outside the context window"
+                .into(),
+        );
+        assert_eq!(
+            index.failure_summary(0),
+            Some(FailureSummary {
+                line: 0,
+                code: None,
+                headline: "Process completed with exit code 1.".into(),
+                location: None,
+                source_line: Some("  see runner output".into()),
+                caret_line: None,
+            })
+        );
+        assert_eq!(index.failure_summary(3), None);
+        assert_eq!(index.failure_summary(index.line_count()), None);
+        assert_eq!(index.failure_summary(usize::MAX), None);
+
+        let index = LogIndex::from_text("##[error] \nerror: \nerror: aborting".into());
+        assert_eq!(index.failure_summary(0), None);
+        assert_eq!(index.failure_summary(1), None);
+        assert_eq!(
+            index.failure_summary(2),
+            Some(FailureSummary {
+                line: 2,
+                code: None,
+                headline: "aborting".into(),
+                location: None,
+                source_line: None,
+                caret_line: None,
+            })
+        );
+    }
+
+    #[test]
+    fn indexes_groups_and_compiler_failure_in_demo_log() {
+        let index = LogIndex::from_text(crate::demo::generate_96k_log());
+        let groups: Vec<_> = index
+            .groups()
+            .iter()
+            .map(|group| {
+                (
+                    group.start_line,
+                    group.end_line,
+                    group.title.as_str(),
+                    group.error_count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (1, 3, "Runner Image", 0),
+                (4, 119, "Run actions/checkout@v4", 0),
+                (
+                    120,
+                    95_997,
+                    "Run cargo test --workspace --all-features --no-fail-fast",
+                    3,
+                ),
+            ]
+        );
+        assert_eq!(index.group_containing(64_209), index.group_at_start(120));
+        assert_eq!(
+            index.failure_summary(64_209),
+            Some(FailureSummary {
+                line: 64_209,
+                code: Some("E0308".into()),
+                headline: "mismatched types".into(),
+                location: Some("tests/fixtures/compile_fail/wrong_offset.rs:28:23".into()),
+                source_line: Some("28 |     viewer.jump_to(offset);".into()),
+                caret_line: Some(
+                    "   |            ------- ^^^^^^ expected `usize`, found `Option<usize>`".into()
+                ),
+            })
+        );
     }
 
     #[test]

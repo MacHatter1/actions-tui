@@ -269,6 +269,46 @@ pub enum ThemeMode {
     Light,
 }
 
+/// Display mode for the Jobs & Steps panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JobsViewMode {
+    #[default]
+    Tree,
+    Waterfall,
+}
+
+/// A GitHub Actions `##[group]` / `##[endgroup]` section inside a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogGroup {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub title: String,
+    pub error_count: usize,
+}
+
+/// Structured failure summary extracted from a log error line and its immediate context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureSummary {
+    pub line: usize,
+    pub code: Option<String>,
+    pub headline: String,
+    pub location: Option<String>,
+    pub source_line: Option<String>,
+    pub caret_line: Option<String>,
+}
+
+/// A single entry in the `Ctrl+K` quick switcher (jobs and steps only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickSwitchItem {
+    pub job_index: usize,
+    pub step_index: Option<usize>,
+    pub label: String,
+    pub detail: String,
+    pub status: RunStatus,
+    pub conclusion: Option<Conclusion>,
+    pub is_failed: bool,
+}
+
 /// Result of hit-testing a mouse click inside the Runs or Jobs panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListHit {
@@ -283,6 +323,7 @@ pub struct UiState<'a> {
     pub repo_label: &'a str,
     pub is_demo: bool,
     pub theme: ThemeMode,
+    pub truecolor: bool,
     pub layout: &'a crate::layout::PanelLayout,
     pub zoomed: Option<PanelId>,
     pub focused: PanelId,
@@ -292,12 +333,19 @@ pub struct UiState<'a> {
     pub selected_run: usize,
     pub jobs: &'a [Job],
     pub selected_job: usize,
+    pub jobs_view: JobsViewMode,
     pub log: &'a crate::log_index::LogIndex,
     pub log_scroll: usize,
     pub log_hscroll: usize,
     pub log_loading: bool,
     pub errors_only: bool,
     pub visible_log_indices: Option<&'a [usize]>,
+    pub folded_groups: &'a std::collections::HashSet<usize>,
+    pub failure_banner_visible: bool,
+    pub failure_card_expanded: bool,
+    pub active_error_index: usize,
+    pub error_drawer_open: bool,
+    pub error_drawer_selected: usize,
     pub show_timestamps: bool,
     pub log_wrap: bool,
     pub follow_log: bool,
@@ -306,6 +354,10 @@ pub struct UiState<'a> {
     pub search_active: bool,
     pub search_matches: &'a [usize],
     pub current_search_match: Option<usize>,
+    pub quick_switch_open: bool,
+    pub quick_switch_query: &'a str,
+    pub quick_switch_items: &'a [QuickSwitchItem],
+    pub quick_switch_selected: usize,
     pub status_message: Option<&'a str>,
     pub error_banner: Option<&'a str>,
     pub rate_limit_remaining: Option<u32>,
