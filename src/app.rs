@@ -381,7 +381,7 @@ impl App {
         Self {
             source,
             repo_label,
-            theme: ThemeMode::Auto,
+            theme: ThemeMode::Dark,
             now,
             runs: Vec::new(),
             selected_run: 0,

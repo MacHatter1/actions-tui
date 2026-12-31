@@ -35,7 +35,7 @@ struct Cli {
     poll_secs: u64,
 
     /// Color palette for the terminal interface.
-    #[arg(long, value_enum, default_value_t = ThemeMode::Auto)]
+    #[arg(long, value_enum, default_value_t = ThemeMode::Dark)]
     theme: ThemeMode,
 }
 
@@ -75,7 +75,7 @@ mod tests {
     #[test]
     fn parses_supported_theme_modes() {
         let default = Cli::try_parse_from(["actions-tui"]).unwrap();
-        assert_eq!(default.theme, ThemeMode::Auto);
+        assert_eq!(default.theme, ThemeMode::Dark);
         for (value, mode) in [
             ("auto", ThemeMode::Auto),
             ("dark", ThemeMode::Dark),

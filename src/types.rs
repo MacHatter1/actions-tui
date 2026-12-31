@@ -261,9 +261,9 @@ pub fn workspace_area(terminal_area: ratatui::layout::Rect) -> ratatui::layout::
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum ThemeMode {
     /// Adapts to the host terminal background (`Color::Reset`).
-    #[default]
     Auto,
     /// Explicit dark palette.
+    #[default]
     Dark,
     /// Explicit light palette.
     Light,
