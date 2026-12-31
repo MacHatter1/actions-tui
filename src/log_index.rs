@@ -27,7 +27,7 @@ impl LogIndex {
         }
 
         let mut start = 0;
-        let mut open_group: Option<LogGroup> = None;
+        let mut open_groups: Vec<usize> = Vec::new();
         for end in memchr_iter(b'\n', index.raw.as_bytes()).chain(std::iter::once(index.raw.len()))
         {
             if start == index.raw.len() {
@@ -38,11 +38,8 @@ impl LogIndex {
             index.line_starts.push(start);
             let line = clean(line_content(&index.raw[start..end]), false);
             if let Some(title) = line.strip_prefix("##[group]") {
-                if let Some(mut group) = open_group.take() {
-                    group.end_line = idx - 1;
-                    index.groups.push(group);
-                }
-                open_group = Some(LogGroup {
+                open_groups.push(index.groups.len());
+                index.groups.push(LogGroup {
                     start_line: idx,
                     end_line: idx,
                     title: title.trim().to_owned(),
@@ -53,24 +50,23 @@ impl LogIndex {
             let (error, warning) = classify(line.as_bytes());
             if error {
                 index.error_lines.push(idx);
-                if let Some(group) = &mut open_group {
-                    group.error_count += 1;
+                for &group in &open_groups {
+                    index.groups[group].error_count += 1;
                 }
             }
             if warning {
                 index.warning_lines.push(idx);
             }
             if line.starts_with("##[endgroup]")
-                && let Some(mut group) = open_group.take()
+                && let Some(group) = open_groups.pop()
             {
-                group.end_line = idx;
-                index.groups.push(group);
+                index.groups[group].end_line = idx;
             }
             start = end + 1;
         }
-        if let Some(mut group) = open_group {
-            group.end_line = index.line_count() - 1;
-            index.groups.push(group);
+        let last_line = index.line_count() - 1;
+        for group in open_groups {
+            index.groups[group].end_line = last_line;
         }
         index
     }
@@ -89,6 +85,20 @@ impl LogIndex {
 
     pub fn raw_bytes_len(&self) -> usize {
         self.raw.len()
+    }
+
+    /// Estimates the heap bytes allocated for the log and its indexes.
+    pub fn estimated_bytes(&self) -> usize {
+        self.raw.capacity()
+            + self.line_starts.capacity() * size_of::<usize>()
+            + self.error_lines.capacity() * size_of::<usize>()
+            + self.warning_lines.capacity() * size_of::<usize>()
+            + self.groups.capacity() * size_of::<LogGroup>()
+            + self
+                .groups
+                .iter()
+                .map(|group| group.title.capacity())
+                .sum::<usize>()
     }
 
     pub fn raw_line(&self, idx: usize) -> Option<&str> {
@@ -144,8 +154,10 @@ impl LogIndex {
         let next = self
             .groups
             .partition_point(|group| group.start_line <= line);
-        let group = self.groups.get(next.checked_sub(1)?)?;
-        (line <= group.end_line).then_some(group)
+        self.groups[..next]
+            .iter()
+            .rev()
+            .find(|group| line <= group.end_line)
     }
 
     pub fn group_at_start(&self, line: usize) -> Option<&LogGroup> {
@@ -187,7 +199,7 @@ impl LogIndex {
 
         let mut next = 0;
         for group in &self.groups {
-            if folded_starts.contains(&group.start_line) {
+            if group.start_line >= next && folded_starts.contains(&group.start_line) {
                 lines.extend(next..=group.start_line);
                 next = group.end_line + 1;
             }
@@ -242,7 +254,13 @@ impl LogIndex {
         let mut first_context = None;
         let end = error_line.saturating_add(6).min(self.line_count());
         for idx in error_line + 1..end {
+            if self.is_error_line(idx) {
+                break;
+            }
             let line = self.clean_line(idx)?;
+            if line.starts_with("##[group]") || line.starts_with("##[endgroup]") {
+                break;
+            }
             if location.is_none()
                 && let Some((_, path)) = line.split_once("--> ")
                 && !path.trim().is_empty()
@@ -952,9 +970,9 @@ mod tests {
                 },
                 LogGroup {
                     start_line: 6,
-                    end_line: 6,
+                    end_line: 9,
                     title: String::new(),
-                    error_count: 0,
+                    error_count: 2,
                 },
                 LogGroup {
                     start_line: 7,
@@ -966,17 +984,76 @@ mod tests {
         );
         assert_eq!(index.error_lines(), [3, 5, 8, 9]);
         for group in index.groups() {
-            for line in group.start_line..=group.end_line {
-                assert_eq!(index.group_containing(line), Some(group));
-            }
+            assert_eq!(index.group_containing(group.start_line), Some(group));
             assert_eq!(index.group_at_start(group.start_line), Some(group));
         }
+        assert_eq!(index.group_containing(9), index.group_at_start(7));
         for line in [0, 5, 10, usize::MAX] {
             assert_eq!(index.group_containing(line), None);
             assert_eq!(index.group_at_start(line), None);
         }
         assert_eq!(index.group_at_start(4), None);
         assert_eq!(index.group_at_start(8), None);
+    }
+
+    #[test]
+    fn nested_groups_keep_ancestor_counts_and_hide_descendants_when_folded() {
+        let index = LogIndex::from_text(
+            concat!(
+                "intro\n",
+                "##[group]Outer\n",
+                "error: outer setup\n",
+                "##[group]Inner\n",
+                "error: inner\n",
+                "##[endgroup]\n",
+                "error: outer teardown\n",
+                "##[endgroup]\n",
+                "error: outside",
+            )
+            .into(),
+        );
+        let [outer, inner] = index.groups() else {
+            panic!("expected two groups");
+        };
+        assert_eq!(
+            (outer.start_line, outer.end_line, outer.error_count),
+            (1, 7, 3)
+        );
+        assert_eq!(
+            (inner.start_line, inner.end_line, inner.error_count),
+            (3, 5, 1)
+        );
+        for line in [1, 2, 6, 7] {
+            assert_eq!(index.group_containing(line), Some(outer));
+        }
+        for line in 3..=5 {
+            assert_eq!(index.group_containing(line), Some(inner));
+        }
+        assert_eq!(index.group_containing(0), None);
+        assert_eq!(index.group_containing(8), None);
+        for folds in [HashSet::from([1]), HashSet::from([1, 3])] {
+            assert_eq!(index.visible_lines_with_folds(&folds), [0, 1, 8]);
+        }
+        assert_eq!(
+            index.visible_lines_with_folds(&HashSet::from([3])),
+            [0, 1, 2, 3, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn estimates_allocated_capacity_including_group_titles() {
+        assert_eq!(LogIndex::empty().estimated_bytes(), 0);
+        let mut raw = String::with_capacity(256);
+        raw.push_str("##[group]Build 🦀\nerror: build\nwarning: slow\n##[endgroup]");
+        let mut index = LogIndex::from_text(raw);
+        let estimated = index.estimated_bytes();
+        let group = &mut index.groups[0];
+        let title_capacity = group.title.capacity();
+        assert!(title_capacity > 0);
+        group.title.reserve(256);
+        let added_capacity = group.title.capacity() - title_capacity;
+        assert!(added_capacity > 0);
+        assert_eq!(index.estimated_bytes(), estimated + added_capacity);
     }
 
     #[test]
@@ -1008,21 +1085,21 @@ mod tests {
     #[test]
     fn keeps_headers_and_original_line_numbers_when_folding() {
         let index = LogIndex::from_text(
-            "intro\n##[group]One\nbody\n##[endgroup]\n##[group]Empty\n##[group]Two\nbody\n##[endgroup]\ncleanup"
+            "intro\n##[group]One\nbody\n##[endgroup]\n##[group]Empty\n##[endgroup]\n##[group]Two\nbody\n##[endgroup]\ncleanup"
                 .into(),
         );
         assert!(index.visible_lines_with_folds(&HashSet::new()).is_empty());
         assert_eq!(
-            index.visible_lines_with_folds(&HashSet::from([1, 4, 5])),
-            [0, 1, 4, 5, 8]
+            index.visible_lines_with_folds(&HashSet::from([1, 4, 6])),
+            [0, 1, 4, 6, 9]
         );
         assert_eq!(
-            index.visible_lines_with_folds(&HashSet::from([5])),
-            [0, 1, 2, 3, 4, 5, 8]
+            index.visible_lines_with_folds(&HashSet::from([6])),
+            [0, 1, 2, 3, 4, 5, 6, 9]
         );
         assert_eq!(
             index.visible_lines_with_folds(&HashSet::from([2, usize::MAX])),
-            [0, 1, 2, 3, 4, 5, 6, 7, 8]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
         assert_eq!(
             LogIndex::from_text("##[group]EOF\nbody".into())
@@ -1034,6 +1111,30 @@ mod tests {
                 .visible_lines_with_folds(&HashSet::from([0]))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn stops_failure_context_at_the_next_error_or_group_marker() {
+        for boundary in [
+            "##[error]error[E0308]: second diagnostic",
+            "2026-12-31T10:11:12Z \x1b[32m##[endgroup]\x1b[0m",
+            "##[group]Another step",
+        ] {
+            let index = LogIndex::from_text(format!(
+                "##[group]Compile\nerror: first diagnostic\n{boundary}\n  --> src/other.rs:7:2\n7 | other();\n  | ^^^"
+            ));
+            let first = index.failure_summary(1).unwrap();
+            assert_eq!(first.headline, "first diagnostic");
+            assert_eq!(first.location, None);
+            assert_eq!(first.source_line, None);
+            assert_eq!(first.caret_line, None);
+            if index.is_error_line(2) {
+                let second = index.failure_summary(2).unwrap();
+                assert_eq!(second.location.as_deref(), Some("src/other.rs:7:2"));
+                assert_eq!(second.source_line.as_deref(), Some("7 | other();"));
+                assert_eq!(second.caret_line.as_deref(), Some("  | ^^^"));
+            }
+        }
     }
 
     #[test]

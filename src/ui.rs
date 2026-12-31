@@ -169,13 +169,13 @@ pub fn render(frame: &mut Frame<'_>, state: &UiState<'_>) {
         .buffer_mut()
         .set_style(area, Style::new().fg(palette.text).bg(palette.background));
     render_header(frame, row(area, 0), state, &palette);
-    if area.height > 1 {
-        render_footer(frame, row(area, area.height - 1), state, &palette);
-    }
-
     let rects = state
         .layout
         .compute_rects_with_zoom(workspace_area(area), state.zoomed);
+    if area.height > 1 {
+        render_footer(frame, row(area, area.height - 1), state, &palette, &rects);
+    }
+
     for &(panel, rect) in &rects {
         if rect.is_empty() {
             continue;
@@ -1011,7 +1011,7 @@ impl<'a> LogViewport<'a> {
             && area.height >= 2
             && area.width > 0
         {
-            if state.failure_card_expanded && area.height >= 8 {
+            if state.failure_card_expanded && area.height >= 4 {
                 3
             } else {
                 1
@@ -2181,7 +2181,13 @@ fn key_hints<'a>(keys: &[(&'a str, &'a str)], palette: &Palette) -> Line<'a> {
     )
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &UiState<'_>, palette: &Palette) {
+fn render_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &UiState<'_>,
+    palette: &Palette,
+    panels: &[(PanelId, Rect)],
+) {
     frame
         .buffer_mut()
         .set_style(area, Style::new().fg(palette.bar_text).bg(palette.bar));
@@ -2246,10 +2252,12 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &UiState<'_>, palette
                 ("j/k", "Select"),
                 (
                     "v",
-                    if state.jobs_view == JobsViewMode::Tree {
-                        "Waterfall"
-                    } else {
+                    if panels.iter().any(|&(panel, rect)| {
+                        panel == PanelId::Jobs && is_waterfall(Block::bordered().inner(rect), state)
+                    }) {
                         "Tree"
+                    } else {
+                        "Waterfall"
                     },
                 ),
                 ("o", "Open"),
@@ -3616,6 +3624,59 @@ mod tests {
     }
 
     #[test]
+    fn jobs_footer_shows_the_toggle_hint_for_the_effective_mode() {
+        let layout = PanelLayout::default_layout();
+        let log = LogIndex::empty();
+        let mut state = UiState {
+            focused: PanelId::Jobs,
+            jobs_view: JobsViewMode::Waterfall,
+            ..empty_state(&layout, &log)
+        };
+
+        for (width, jobs_columns, hint) in [(97, 31, "v Waterfall"), (100, 32, "v Tree")] {
+            let buffer = draw(width, 22, &state);
+            let rect = panel_rect(&buffer, &layout, PanelId::Jobs);
+            assert_eq!(Block::bordered().inner(rect).width, jobs_columns);
+            assert!(text_in(&buffer, row(buffer.area, 21)).contains(hint));
+        }
+
+        state.zoomed = Some(PanelId::Jobs);
+        let zoomed = draw(97, 22, &state);
+        assert!(text_in(&zoomed, row(zoomed.area, 21)).contains("v Tree"));
+    }
+
+    #[test]
+    fn expands_the_failure_card_with_four_inner_rows() {
+        let layout = PanelLayout::default_layout();
+        let demo = DemoCluster::new(fixed_time());
+        let jobs = demo.jobs_for_run(demo.runs()[1].id);
+        let log = LogIndex::from_text("error: diagnostic\n  context line".into());
+        let state = UiState {
+            jobs: &jobs,
+            zoomed: Some(PanelId::Logs),
+            failure_banner_visible: true,
+            failure_card_expanded: true,
+            ..empty_state(&layout, &log)
+        };
+
+        for inner_height in 3..=7 {
+            let buffer = draw(100, inner_height + 4, &state);
+            let rect = workspace_area(buffer.area);
+            let (card_rows, hint) = if inner_height >= 4 {
+                (3, "x collapse")
+            } else {
+                (1, "x card")
+            };
+            assert_eq!(
+                log_stream_height(rect, &state),
+                usize::from(inner_height - card_rows)
+            );
+            assert!(text_in(&buffer, row(rect, card_rows)).contains(hint));
+            assert!(text_in(&buffer, row(rect, card_rows + 1)).contains("error: diagnostic"));
+        }
+    }
+
+    #[test]
     fn failure_headers_groups_and_drawer_share_exact_stream_geometry() {
         let layout = PanelLayout::default_layout();
         let demo = DemoCluster::new(fixed_time());
@@ -3672,7 +3733,7 @@ mod tests {
         assert!(text_in(&collapsed, row(collapsed.area, 4)).contains("before the error"));
 
         state.failure_card_expanded = true;
-        for (height, pinned) in [(5, 0), (11, 1), (12, 3), (13, 3), (14, 4)] {
+        for (height, pinned) in [(5, 0), (11, 3), (12, 3), (13, 3), (14, 4)] {
             let buffer = draw(120, height, &state);
             let rect = workspace_area(buffer.area);
             assert_eq!(
@@ -3680,7 +3741,7 @@ mod tests {
                 usize::from(height - 4 - pinned)
             );
             let logs = text_in(&buffer, rect);
-            assert_eq!(logs.contains("x collapse"), height >= 12);
+            assert_eq!(logs.contains("x collapse"), height >= 8);
             assert_eq!(logs.contains("▾ 1"), height >= 14);
         }
 
