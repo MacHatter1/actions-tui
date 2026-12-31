@@ -15,24 +15,9 @@ A native, pure-Rust terminal cockpit for GitHub Actions — failed jobs open str
 
 </div>
 
-```text
- harbor-labs/actions-tui › #1280 › integration-tests                                    ● LIVE
-╭ 1 Workflow Runs ──────── 5 runs ╮╭ 3 Log Viewer ⠿  4 errors ──────────── Ln 64,210 / 96,000 ╮
-│ ⠹ #1281 Stream job logs   2m 30s││▌ ✗ E0308 mismatched types · wrong_offset.rs:28  1/4 ‹N n›│
-│▌✗ #1280 Index large logs 16m 07s││ ▾ 121  Run cargo test --workspace --all-features [ / ]   │
-│ ✓ #1279 Cache workspace   2m 01s││ 64208   test layout::zoom_fills_area ... ok             ││
-│ ⊘ #1278 Release v0.1.0    1m 04s││ 64209   Compiling actions-tui-fixtures v0.1.0           ││
-╰─────────────────────────────────╯│ 64210 ▶ ##[error]error[E0308]: mismatched types         ▪│
-╭ 2 Jobs & Steps ─────── 2/3 done ╮│ 64211     --> tests/fixtures/compile_fail/offset.rs:28  ││
-│ ✓ lint & fmt                33s ││ 64213  28 |     viewer.jump_to(offset);                 ││
-│▌✗ integration-tests      7m 22s ││ 64214     |            ------- ^^^^^^ expected `usize`  ││
-│   ├─ ✓ Checkout              6s │╰─ wrap · timestamps ─────────────────────── 96,000 lines ─╯
-│   ├─ ✓ Compile workspace 4m 12s │╭ 4 Run Details ────────────────────── 4 errors · 3 warns ╮
-│   └─ ✗ Run integration   2m 49s ││▌ ✗ integration-tests › Run integration · Ln 64,210 e Jump│
-│ ○ release-artifacts     skipped ││ Workflow CI / Build & Test  Branch feat/fast-log-viewer  │
-╰─────────────────────────────────╯╰──────────────────────────────────────────────────────────╯
- / Search   n/N Errors   x Card   D Error list   z Zoom   ^K Switch             ? Help   q Quit
-```
+<p align="center">
+  <img alt="actions-tui failed job triage on a 96,000-line log" src="assets/screenshot-triage.png" width="920">
+</p>
 
 ---
 
@@ -62,6 +47,10 @@ GitHub's Actions web UI works fine until you're in flow:
 - **Compact Status Tree (default):** Completed and queued jobs collapse to one row; active jobs show smooth 80-step fractional progress bars (`▏▎▍▌▋▊▉█`), live braille spinners, and remaining-time ETAs computed from recent run history.
 - **Live Gantt Waterfall (`v`):** Toggle a shared time-axis waterfall (`0s … 2m ▼ … 6m`) to see job parallelism, start offsets, live `▼` cursor, and amber over-estimate alerts at a glance.
 - **Click any step** (or hit **`Ctrl+K`**) to jump straight to that step's log section.
+
+<p align="center">
+  <img alt="actions-tui live Gantt waterfall view" src="assets/screenshot-waterfall.png" width="920">
+</p>
 
 ### 3. Sub-Millisecond 96,000-Line Log Engine
 - **SIMD indexing (`memchr`):** Indexes 96,000 lines, errors, warnings, and nested `##[group]` sections in a single pass.
