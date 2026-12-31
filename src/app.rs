@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     fmt,
     future::pending,
     io::{self, IsTerminal, Stdout, Write},
@@ -45,7 +45,10 @@ use crate::{
     github::{GitHubClient, RateLimit},
     layout::{DividerHandle, DragState, PanelLayout, SplitAxis},
     log_index::LogIndex,
-    types::{Job, ListHit, PanelId, ThemeMode, UiState, WorkflowRun, workspace_area},
+    types::{
+        Conclusion, Job, JobsViewMode, ListHit, PanelId, QuickSwitchItem, ThemeMode, UiState,
+        WorkflowRun, workspace_area,
+    },
     ui,
 };
 
@@ -55,6 +58,7 @@ const LOG_CACHE_SIZE: usize = 8;
 const LOG_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const BLOCKING_SEARCH_THRESHOLD: usize = 5_000;
 const ERROR_CONTEXT: usize = 3;
+const WATERFALL_MIN_WIDTH: u16 = 32;
 const MAX_OSC52_BYTES: usize = 64 * 1024;
 const TITLE_DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const REFRESHING: &str = "Refreshing GitHub Actions";
@@ -332,12 +336,14 @@ pub struct App {
     source: Source,
     repo_label: String,
     theme: ThemeMode,
+    truecolor: bool,
     now: DateTime<Utc>,
     runs: Vec<WorkflowRun>,
     selected_run: usize,
     run_generation: u64,
     jobs: Arc<[Job]>,
     selected_job: usize,
+    jobs_view: JobsViewMode,
     job_generation: u64,
     log: Arc<LogIndex>,
     log_cache: VecDeque<(u64, IndexedLog)>,
@@ -346,10 +352,19 @@ pub struct App {
     log_loading: bool,
     errors_only: bool,
     error_context_indices: Vec<usize>,
+    folded_groups: HashSet<usize>,
+    folded_visible_indices: Option<Vec<usize>>,
     log_wrap: bool,
     show_timestamps: bool,
     follow_log: bool,
     current_error: Option<usize>,
+    failure_banner_visible: bool,
+    failure_card_expanded: bool,
+    active_error_index: usize,
+    error_drawer_open: bool,
+    error_drawer_selected: usize,
+    error_drawer_saved_scroll: Option<usize>,
+    error_drawer_saved_follow: bool,
     search_query: String,
     search_editing: bool,
     search_matches: Vec<usize>,
@@ -358,6 +373,12 @@ pub struct App {
     search_gen: u64,
     pending_search: Option<bool>,
     search_task: Option<JoinHandle<SearchResult>>,
+    quick_switch_open: bool,
+    quick_switch_query: String,
+    quick_switch_items: Vec<QuickSwitchItem>,
+    quick_switch_selected: usize,
+    quick_switch_saved: Option<(PanelId, usize, usize)>,
+    pending_step_jump: Option<String>,
     layout: PanelLayout,
     layout_path: Option<PathBuf>,
     focused: PanelId,
@@ -382,12 +403,16 @@ impl App {
             source,
             repo_label,
             theme: ThemeMode::Dark,
+            truecolor: std::env::var("COLORTERM").is_ok_and(|value| {
+                value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
+            }),
             now,
             runs: Vec::new(),
             selected_run: 0,
             run_generation: 0,
             jobs: Arc::default(),
             selected_job: 0,
+            jobs_view: JobsViewMode::Tree,
             job_generation: 0,
             log: Arc::default(),
             log_cache: VecDeque::new(),
@@ -396,10 +421,19 @@ impl App {
             log_loading: false,
             errors_only: false,
             error_context_indices: Vec::new(),
+            folded_groups: HashSet::new(),
+            folded_visible_indices: None,
             log_wrap: false,
             show_timestamps: false,
             follow_log: false,
             current_error: None,
+            failure_banner_visible: false,
+            failure_card_expanded: false,
+            active_error_index: 0,
+            error_drawer_open: false,
+            error_drawer_selected: 0,
+            error_drawer_saved_scroll: None,
+            error_drawer_saved_follow: false,
             search_query: String::new(),
             search_editing: false,
             search_matches: Vec::new(),
@@ -408,6 +442,12 @@ impl App {
             search_gen: 0,
             pending_search: None,
             search_task: None,
+            quick_switch_open: false,
+            quick_switch_query: String::new(),
+            quick_switch_items: Vec::new(),
+            quick_switch_selected: 0,
+            quick_switch_saved: None,
+            pending_step_jump: None,
             layout: PanelLayout::default_layout(),
             layout_path: None,
             focused: PanelId::Runs,
@@ -442,6 +482,7 @@ impl App {
             repo_label: &self.repo_label,
             is_demo: matches!(self.source, Source::Demo(_)),
             theme: self.theme,
+            truecolor: self.truecolor,
             layout: &self.layout,
             zoomed: self.zoomed,
             focused: self.focused,
@@ -451,12 +492,19 @@ impl App {
             selected_run: self.selected_run,
             jobs: &self.jobs,
             selected_job: self.selected_job,
+            jobs_view: self.jobs_view,
             log: &self.log,
             log_scroll: self.log_scroll,
             log_hscroll: self.log_hscroll,
             log_loading: self.log_loading,
             errors_only: self.errors_only,
             visible_log_indices: self.visible_log_indices(),
+            folded_groups: &self.folded_groups,
+            failure_banner_visible: self.failure_banner_visible,
+            failure_card_expanded: self.failure_card_expanded,
+            active_error_index: self.active_error_index,
+            error_drawer_open: self.error_drawer_open,
+            error_drawer_selected: self.error_drawer_selected,
             log_wrap: self.log_wrap,
             show_timestamps: self.show_timestamps,
             follow_log: self.follow_log,
@@ -465,6 +513,10 @@ impl App {
             search_active: self.search_editing,
             search_matches: &self.search_matches,
             current_search_match: self.current_search_match,
+            quick_switch_open: self.quick_switch_open,
+            quick_switch_query: &self.quick_switch_query,
+            quick_switch_items: &self.quick_switch_items,
+            quick_switch_selected: self.quick_switch_selected,
             status_message: self.status_message.as_deref(),
             error_banner: match &self.source {
                 Source::GitHub(requests) => requests.backoff.as_ref().map(|b| b.message.as_str()),
@@ -560,6 +612,7 @@ impl App {
         self.jobs = Arc::default();
         self.selected_job = 0;
         self.change_job();
+        self.rebuild_quick_switch();
         self.set_error(ErrorScope::Jobs, None);
         self.request_jobs();
     }
@@ -610,6 +663,10 @@ impl App {
                 Source::GitHub(_) => {}
             }
         }
+        if let Some((_, saved_job, _)) = &mut self.quick_switch_saved {
+            *saved_job = self.selected_job;
+        }
+        self.rebuild_quick_switch();
         self.dirty = true;
     }
 
@@ -629,9 +686,20 @@ impl App {
         self.set_status(None);
         self.log = Arc::default();
         self.error_context_indices.clear();
+        self.folded_groups.clear();
+        self.folded_visible_indices = None;
         self.log_scroll = 0;
         self.log_hscroll = 0;
         self.current_error = None;
+        self.hide_failure_banner();
+        self.active_error_index = 0;
+        self.close_error_drawer(false);
+        self.error_drawer_selected = 0;
+        if let Some((_, saved_job, saved_scroll)) = &mut self.quick_switch_saved {
+            *saved_job = self.selected_job;
+            *saved_scroll = 0;
+        }
+        self.pending_step_jump = None;
         self.reset_search_results();
         self.log_loading = false;
         self.request_log();
@@ -727,6 +795,10 @@ impl App {
 
     fn set_log(&mut self, log: Arc<LogIndex>, jump_on_load: bool) {
         let previous_line = self.log_line_at_offset();
+        let active_error = self.log.error_lines().get(self.active_error_index).copied();
+        let drawer_anchor = self
+            .error_drawer_saved_scroll
+            .and_then(|offset| self.log_line_at(offset));
         let selected_match_line = if jump_on_load {
             None
         } else {
@@ -738,23 +810,48 @@ impl App {
         if self.errors_only {
             self.error_context_indices = self.log.error_context_lines(ERROR_CONTEXT);
         }
+        self.folded_groups
+            .retain(|&start| self.log.group_at_start(start).is_some());
+        self.rebuild_folded_indices();
         self.log_loading = false;
         self.index_search(false, selected_match_line);
+        let error_count = self.log.error_lines().len();
+        self.active_error_index = active_error
+            .and_then(|line| self.log.error_lines().binary_search(&line).ok())
+            .unwrap_or_else(|| self.active_error_index.min(error_count.saturating_sub(1)));
+        self.current_error = self
+            .current_error
+            .filter(|&line| self.log.is_error_line(line));
+        if error_count == 0 {
+            self.hide_failure_banner();
+            self.close_error_drawer(false);
+        } else if self.error_drawer_open {
+            self.error_drawer_selected = self.error_drawer_selected.min(error_count - 1);
+            if let Some(line) = drawer_anchor {
+                self.error_drawer_saved_scroll = Some(self.log_offset_for_line(line));
+            }
+        }
         if jump_on_load {
             self.log_scroll = 0;
             self.current_error = None;
+            self.hide_failure_banner();
+            self.active_error_index = 0;
             if !self.follow_log
                 && self.jobs.get(self.selected_job).is_some_and(Job::is_failed)
-                && self.log.first_error().is_some()
+                && error_count != 0
             {
                 self.jump_to_first_error();
             }
-        } else if self.errors_only
-            && let Some(line) = previous_line
-        {
+        } else if let Some(line) = previous_line {
             self.log_scroll = self.log_offset_for_line(line);
         }
         self.clamp_log_scroll();
+        if let Some(name) = self.pending_step_jump.take() {
+            self.close_error_drawer(false);
+            self.jump_to_step_line(&name);
+        } else if self.error_drawer_open {
+            self.preview_drawer_error();
+        }
         self.dirty = true;
     }
 
@@ -835,6 +932,8 @@ impl App {
                         if cooling_down && let Source::GitHub(requests) = &mut self.source {
                             requests.log = Some(request);
                             self.log_loading = !request.background;
+                        } else {
+                            self.pending_step_jump = None;
                         }
                         self.set_error(
                             ErrorScope::Log,
@@ -907,17 +1006,33 @@ impl App {
     }
 
     fn log_viewport_height(&self) -> usize {
-        usize::from(self.panel_rect(PanelId::Logs).height.saturating_sub(2))
+        self.log_viewport_height_at(self.log_scroll)
+    }
+
+    fn log_viewport_height_at(&self, offset: usize) -> usize {
+        let state = UiState {
+            log_scroll: offset,
+            ..self.ui_state()
+        };
+        ui::log_stream_height(self.panel_rect(PanelId::Logs), &state)
     }
 
     fn visible_log_indices(&self) -> Option<&[usize]> {
-        self.errors_only.then_some(&self.error_context_indices)
+        if self.errors_only {
+            Some(&self.error_context_indices)
+        } else {
+            self.folded_visible_indices.as_deref()
+        }
     }
 
     fn log_line_at_offset(&self) -> Option<usize> {
+        self.log_line_at(self.log_scroll)
+    }
+
+    fn log_line_at(&self, offset: usize) -> Option<usize> {
         match self.visible_log_indices() {
-            Some(indices) => indices.get(self.log_scroll).copied(),
-            None => (self.log_scroll < self.log.line_count()).then_some(self.log_scroll),
+            Some(indices) => indices.get(offset).copied(),
+            None => (offset < self.log.line_count()).then_some(offset),
         }
     }
 
@@ -928,14 +1043,91 @@ impl App {
 
     fn toggle_errors_only(&mut self) {
         let line = self.log_line_at_offset().unwrap_or(0);
-        self.errors_only = !self.errors_only;
-        if self.errors_only {
+        self.set_errors_only(!self.errors_only);
+        let anchor = self.folded_group_start(line).unwrap_or(line);
+        self.log_scroll = self.log_offset_for_line(anchor);
+        self.clamp_log_scroll();
+        self.hide_failure_banner_if_offscreen();
+        self.dirty = true;
+    }
+
+    fn set_errors_only(&mut self, enabled: bool) {
+        self.errors_only = enabled;
+        if enabled {
             self.error_context_indices = self.log.error_context_lines(ERROR_CONTEXT);
         } else {
             self.error_context_indices.clear();
         }
-        self.log_scroll = self.log_offset_for_line(line);
-        self.clamp_log_scroll();
+        self.rebuild_folded_indices();
+    }
+
+    fn rebuild_folded_indices(&mut self) {
+        self.folded_visible_indices = (!self.errors_only && !self.folded_groups.is_empty())
+            .then(|| self.log.visible_lines_with_folds(&self.folded_groups));
+    }
+
+    fn folded_group_start(&self, line: usize) -> Option<usize> {
+        self.log
+            .group_containing(line)
+            .map(|group| group.start_line)
+            .filter(|start| self.folded_groups.contains(start))
+    }
+
+    fn unfold_for_log_jump(&mut self, line: usize) {
+        let Some(start) = self.folded_group_start(line) else {
+            return;
+        };
+        let anchor = self.log_line_at_offset();
+        let drawer_anchor = self
+            .error_drawer_saved_scroll
+            .and_then(|offset| self.log_line_at(offset));
+        self.folded_groups.remove(&start);
+        self.rebuild_folded_indices();
+        if let Some(line) = anchor {
+            self.log_scroll = self.log_offset_for_line(line);
+        }
+        if let Some(line) = drawer_anchor {
+            self.error_drawer_saved_scroll = Some(self.log_offset_for_line(line));
+        }
+        self.dirty = true;
+    }
+
+    fn navigate_group(&mut self, forward: bool) {
+        let current = self.log_line_at_offset().unwrap_or(0);
+        let target = if forward {
+            self.log.next_group_after(current)
+        } else {
+            self.log.prev_group_before(current)
+        };
+        if let Some(start) = target {
+            if self.errors_only {
+                self.set_errors_only(false);
+            }
+            self.set_follow_log(false);
+            self.set_log_scroll(self.log_offset_for_line(start));
+            self.hide_failure_banner_if_offscreen();
+        }
+    }
+
+    fn toggle_group_fold(&mut self) {
+        let Some(start) = self
+            .log_line_at_offset()
+            .and_then(|line| self.log.group_containing(line))
+            .map(|group| group.start_line)
+        else {
+            return;
+        };
+        if !self.folded_groups.remove(&start) {
+            self.folded_groups.insert(start);
+        }
+        if self.errors_only {
+            self.set_errors_only(false);
+        } else {
+            self.rebuild_folded_indices();
+        }
+        self.set_follow_log(false);
+        self.set_log_scroll(self.log_offset_for_line(start));
+        self.hide_failure_banner_if_offscreen();
         self.dirty = true;
     }
 
@@ -953,14 +1145,28 @@ impl App {
     }
 
     fn scroll_log_to(&mut self, offset: usize) {
-        let offset = offset.min(self.last_log_page());
-        if self.log_scroll != offset {
-            self.log_scroll = offset;
-            self.current_error = None;
-            self.current_search_match = None;
-            self.search_match_to_restore = None;
-            self.dirty = true;
+        let last_page = self.last_log_page();
+        // An anchored view can start below the last full page after pinned rows disappear.
+        let offset = if offset == usize::MAX {
+            last_page
+        } else {
+            offset.min(last_page.max(self.log_scroll))
+        };
+        if self.set_log_scroll(offset) {
+            self.hide_failure_banner_if_offscreen();
         }
+    }
+
+    fn set_log_scroll(&mut self, offset: usize) -> bool {
+        if self.log_scroll == offset {
+            return false;
+        }
+        self.log_scroll = offset;
+        self.current_error = None;
+        self.current_search_match = None;
+        self.search_match_to_restore = None;
+        self.dirty = true;
+        true
     }
 
     fn scroll_log(&mut self, delta: isize) {
@@ -975,6 +1181,7 @@ impl App {
         self.follow_log = follow;
         if follow {
             self.scroll_log_to(usize::MAX);
+            self.clamp_log_scroll();
         }
     }
 
@@ -1001,36 +1208,183 @@ impl App {
         }
     }
 
-    fn jump_to_error(&mut self, line: usize) {
-        let rect = self.panel_rect(PanelId::Logs);
-        let mut remaining = usize::from(rect.height.saturating_sub(3));
-        // Match the log renderer's borders, minimap column, and line-number gutter.
-        let body_width = rect.width.saturating_sub(2);
-        let gutter = self.log.line_count().max(1).ilog10() as u16 + 5;
-        let width = usize::from(body_width.saturating_sub(gutter + u16::from(body_width >= 8)));
-        let indices = self.visible_log_indices();
-        let mut start = self.log_offset_for_line(line);
-        // The error filter always retains up to ERROR_CONTEXT consecutive lines before an error.
-        for position in (start.saturating_sub(ERROR_CONTEXT)..start).rev() {
-            if remaining == 0 {
-                break;
+    fn toggle_failure_card(&mut self) {
+        if self.jobs.get(self.selected_job).is_some_and(Job::is_failed)
+            && !self.log.error_lines().is_empty()
+        {
+            self.failure_card_expanded = !self.failure_card_expanded;
+            self.failure_banner_visible = true;
+            self.dirty = true;
+        }
+    }
+
+    fn hide_failure_banner(&mut self) {
+        self.dirty |= self.failure_banner_visible || self.failure_card_expanded;
+        self.failure_banner_visible = false;
+        self.failure_card_expanded = false;
+    }
+
+    fn hide_failure_banner_if_offscreen(&mut self) {
+        if self.failure_banner_visible
+            && !self
+                .log
+                .error_lines()
+                .get(self.active_error_index)
+                .is_some_and(|&line| self.log_line_is_visible(line))
+        {
+            self.hide_failure_banner();
+        }
+    }
+
+    fn log_line_rows(&self, line: usize, width: usize, budget: usize) -> usize {
+        if self.log_wrap && width > 0 && (self.errors_only || !self.folded_groups.contains(&line)) {
+            self.log
+                .clean_line_with_timestamp(line, self.show_timestamps)
+                .map_or(1, |text| wrapped_context_rows(&text, width, budget))
+        } else {
+            1
+        }
+    }
+
+    fn log_gap_rows(&self, before: usize, after: usize) -> usize {
+        usize::from(self.errors_only && after > before + 1)
+    }
+
+    fn log_line_is_visible(&self, line: usize) -> bool {
+        let position = self.log_offset_for_line(line);
+        let Some(distance) = position.checked_sub(self.log_scroll) else {
+            return false;
+        };
+        let mut remaining = self.log_viewport_height();
+        if distance >= remaining || self.log_line_at(position) != Some(line) {
+            return false;
+        }
+        let width = ui::log_stream_text_width(self.panel_rect(PanelId::Logs), &self.ui_state());
+        for offset in self.log_scroll..position {
+            let index = self.log_line_at(offset).unwrap();
+            let next = self.log_line_at(offset + 1).unwrap();
+            let rows = self.log_line_rows(index, width, remaining) + self.log_gap_rows(index, next);
+            if rows >= remaining {
+                return false;
             }
-            let index = indices.map_or(position, |indices| indices[position]);
-            let rows = if self.log_wrap && width > 0 {
-                self.log
-                    .clean_line_with_timestamp(index, self.show_timestamps)
-                    .map_or(1, |text| wrapped_context_rows(&text, width, remaining))
-            } else {
-                1
-            };
-            if rows > remaining {
-                break;
-            }
-            start = position;
             remaining -= rows;
         }
-        self.scroll_log_to(start);
+        true
+    }
+
+    fn error_context_start(&self, line: usize) -> usize {
+        let rect = self.panel_rect(PanelId::Logs);
+        let state = self.ui_state();
+        let height = ui::log_stream_height(
+            rect,
+            &UiState {
+                log_scroll: usize::MAX,
+                ..state
+            },
+        );
+        let width = ui::log_stream_text_width(rect, &self.ui_state());
+        let mut start = self.log_offset_for_line(line);
+        let mut next = line;
+        let mut used = 1;
+        for position in (start.saturating_sub(ERROR_CONTEXT)..start).rev() {
+            if used >= height {
+                break;
+            }
+            let index = self.log_line_at(position).unwrap();
+            used +=
+                self.log_line_rows(index, width, height - used) + self.log_gap_rows(index, next);
+            if used <= self.log_viewport_height_at(position) {
+                start = position;
+            }
+            next = index;
+        }
+        start.min(self.last_log_page())
+    }
+
+    fn jump_to_error(&mut self, line: usize) {
+        let Ok(index) = self.log.error_lines().binary_search(&line) else {
+            return;
+        };
+        self.select_error(index, false);
+    }
+
+    fn select_error(&mut self, index: usize, preserve_view: bool) {
+        let line = self.log.error_lines()[index];
+        self.set_follow_log(false);
+        self.unfold_for_log_jump(line);
+        self.active_error_index = index;
+        self.failure_banner_visible = true;
+        if !preserve_view || !self.log_line_is_visible(line) {
+            self.set_log_scroll(self.error_context_start(line));
+        }
         self.current_error = Some(line);
+        self.dirty = true;
+    }
+
+    fn open_error_drawer(&mut self) {
+        if self.log.error_lines().is_empty() {
+            self.set_status(Some("No errors in this log".into()));
+            return;
+        }
+        self.cancel_pointer_action();
+        let scroll = self.log_scroll;
+        self.error_drawer_saved_scroll = Some(scroll);
+        self.error_drawer_saved_follow = self.follow_log;
+        self.set_follow_log(false);
+        self.error_drawer_selected = self.active_error_index;
+        self.error_drawer_open = true;
+        self.focus(PanelId::Logs);
+        self.log_scroll = scroll;
+        self.preview_drawer_error();
+    }
+
+    fn preview_drawer_error(&mut self) {
+        let line = self.log.error_lines()[self.error_drawer_selected];
+        self.unfold_for_log_jump(line);
+        if !self.log_line_is_visible(line) {
+            self.log_scroll = self.error_context_start(line);
+        }
+        self.dirty = true;
+    }
+
+    fn close_error_drawer(&mut self, restore: bool) {
+        if self.error_drawer_open {
+            self.error_drawer_open = false;
+            if let Some(scroll) = self.error_drawer_saved_scroll.take()
+                && restore
+            {
+                self.log_scroll = scroll;
+                self.follow_log = self.error_drawer_saved_follow;
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn handle_drawer_key(&mut self, key: KeyCode) {
+        let delta = match key {
+            KeyCode::Char('j') | KeyCode::Down => 1,
+            KeyCode::Char('k') | KeyCode::Up => -1,
+            KeyCode::Enter => {
+                self.close_error_drawer(false);
+                self.select_error(self.error_drawer_selected, true);
+                return;
+            }
+            KeyCode::Esc => {
+                self.close_error_drawer(true);
+                return;
+            }
+            KeyCode::Char('D') => {
+                self.close_error_drawer(false);
+                self.hide_failure_banner_if_offscreen();
+                return;
+            }
+            _ => return,
+        };
+        self.error_drawer_selected = self
+            .error_drawer_selected
+            .saturating_add_signed(delta)
+            .min(self.log.error_lines().len() - 1);
+        self.preview_drawer_error();
     }
 
     fn navigate_log_match(&mut self, forward: bool) {
@@ -1055,14 +1409,20 @@ impl App {
                 self.select_search_match(index);
             }
         } else {
-            let current = self.current_error.unwrap_or(current_line);
+            let banner_error = self
+                .failure_banner_visible
+                .then(|| self.log.error_lines().get(self.active_error_index).copied())
+                .flatten();
+            let current = self.current_error.or(banner_error).unwrap_or(current_line);
             let line = if forward {
                 self.log.next_error_after(current)
             } else {
                 self.log.prev_error_before(current)
             };
             if let Some(line) = line {
-                self.set_follow_log(false);
+                if self.zoomed.is_some() {
+                    self.focus(PanelId::Logs);
+                }
                 self.jump_to_error(line);
                 self.set_status(Some(format!(
                     "Error at line {}",
@@ -1125,7 +1485,7 @@ impl App {
                 let index = self.search_matches.partition_point(|&item| item < line);
                 self.current_search_match = (index < self.search_matches.len()).then_some(index);
             }
-            if result.jump {
+            if result.jump && !self.error_drawer_open && !self.quick_switch_open {
                 self.navigate_log_match(true);
             }
             self.dirty = true;
@@ -1140,13 +1500,12 @@ impl App {
 
     fn jump_to_log_line(&mut self, line: usize) {
         self.set_follow_log(false);
-        if self
-            .visible_log_indices()
-            .is_some_and(|indices| indices.binary_search(&line).is_err())
-        {
+        self.unfold_for_log_jump(line);
+        if self.errors_only && self.error_context_indices.binary_search(&line).is_err() {
             self.toggle_errors_only();
         }
         self.scroll_log_to(self.log_offset_for_line(line));
+        self.hide_failure_banner_if_offscreen();
     }
 
     fn clear_search(&mut self) {
@@ -1175,6 +1534,150 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn toggle_jobs_view(&mut self) {
+        self.jobs_view = match self.jobs_view {
+            JobsViewMode::Waterfall => JobsViewMode::Tree,
+            JobsViewMode::Tree => {
+                let width = self.panel_rect(PanelId::Jobs).width.saturating_sub(2);
+                if width < WATERFALL_MIN_WIDTH {
+                    self.set_status(Some(
+                        "Jobs panel too narrow for waterfall (need 32 cols)".into(),
+                    ));
+                    return;
+                }
+                JobsViewMode::Waterfall
+            }
+        };
+        self.set_status(None);
+        self.dirty = true;
+    }
+
+    fn open_quick_switch(&mut self) {
+        self.cancel_pointer_action();
+        self.quick_switch_saved = Some((self.focused, self.selected_job, self.log_scroll));
+        self.quick_switch_open = true;
+        self.quick_switch_query.clear();
+        self.quick_switch_selected = 0;
+        self.rebuild_quick_switch();
+    }
+
+    fn rebuild_quick_switch(&mut self) {
+        if !self.quick_switch_open {
+            return;
+        }
+        let query = self.quick_switch_query.to_lowercase();
+        let matches = |job: &str, step: &str| {
+            query
+                .split_whitespace()
+                .all(|term| job.contains(term) || step.contains(term))
+        };
+        self.quick_switch_items.clear();
+        for (job_index, job) in self.jobs.iter().enumerate() {
+            let job_name = job.name.to_lowercase();
+            if matches(&job_name, "") {
+                self.quick_switch_items.push(QuickSwitchItem {
+                    job_index,
+                    step_index: None,
+                    label: job.name.clone(),
+                    detail: String::new(),
+                    status: job.status,
+                    conclusion: job.conclusion,
+                    is_failed: job.is_failed(),
+                });
+            }
+            for (step_index, step) in job.steps.iter().enumerate() {
+                if matches(&job_name, &step.name.to_lowercase()) {
+                    self.quick_switch_items.push(QuickSwitchItem {
+                        job_index,
+                        step_index: Some(step_index),
+                        label: step.name.clone(),
+                        detail: job.name.clone(),
+                        status: step.status,
+                        conclusion: step.conclusion,
+                        is_failed: step.conclusion.is_some_and(Conclusion::is_failure),
+                    });
+                }
+            }
+        }
+        self.quick_switch_items.sort_by_key(|item| {
+            if item.is_failed {
+                0
+            } else if item.status.is_active() {
+                1
+            } else {
+                2
+            }
+        });
+        self.quick_switch_selected = self
+            .quick_switch_selected
+            .min(self.quick_switch_items.len().saturating_sub(1));
+        self.dirty = true;
+    }
+
+    fn close_quick_switch(&mut self) -> Option<(PanelId, usize, usize)> {
+        self.quick_switch_open = false;
+        self.quick_switch_items.clear();
+        self.dirty = true;
+        self.quick_switch_saved.take()
+    }
+
+    fn handle_quick_switch_key(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let delta = match key.code {
+            KeyCode::Down => 1,
+            KeyCode::Up => -1,
+            KeyCode::Char('n') if control => 1,
+            KeyCode::Char('p') if control => -1,
+            KeyCode::Esc => {
+                if let Some((panel, job, scroll)) = self.close_quick_switch() {
+                    self.focus(panel);
+                    self.select_job(job);
+                    self.log_scroll = scroll;
+                }
+                return;
+            }
+            KeyCode::Enter => {
+                if let Some(item) = self.quick_switch_items.get(self.quick_switch_selected) {
+                    let (job, step) = (item.job_index, item.step_index);
+                    self.close_quick_switch();
+                    self.close_error_drawer(false);
+                    if self.search_editing {
+                        self.clear_search();
+                    }
+                    self.focus(PanelId::Jobs);
+                    if let Some(step) = step {
+                        self.jump_to_step(job, step);
+                    } else {
+                        self.select_job(job);
+                    }
+                }
+                return;
+            }
+            KeyCode::Backspace => {
+                if self.quick_switch_query.pop().is_some() {
+                    self.rebuild_quick_switch();
+                }
+                return;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.quick_switch_query.push(c);
+                self.rebuild_quick_switch();
+                return;
+            }
+            _ => return,
+        };
+        let selected = self
+            .quick_switch_selected
+            .saturating_add_signed(delta)
+            .min(self.quick_switch_items.len().saturating_sub(1));
+        self.dirty |= self.quick_switch_selected != selected;
+        self.quick_switch_selected = selected;
     }
 
     fn focus(&mut self, panel: PanelId) {
@@ -1254,8 +1757,22 @@ impl App {
         if control && key.code == KeyCode::Char('c') {
             return true;
         }
+        if self.quick_switch_open {
+            self.handle_quick_switch_key(key);
+            return false;
+        }
+        if control && key.code == KeyCode::Char('k') && !self.show_help {
+            self.open_quick_switch();
+            return false;
+        }
         if self.search_editing {
             self.handle_search_key(key);
+            return false;
+        }
+        if self.error_drawer_open {
+            if !control {
+                self.handle_drawer_key(key.code);
+            }
             return false;
         }
         if key.code == KeyCode::Char('q') {
@@ -1290,11 +1807,21 @@ impl App {
                 self.scroll_log_to(0);
             }
             KeyCode::Char('G') => self.scroll_log_to(usize::MAX),
-            KeyCode::Char('e') => {
-                self.set_follow_log(false);
+            KeyCode::Enter if self.focused == PanelId::Logs => self.toggle_group_fold(),
+            KeyCode::Enter | KeyCode::Char('e')
+                if key.code == KeyCode::Char('e') || self.focused == PanelId::Details =>
+            {
+                if self.zoomed.is_some() {
+                    self.focus(PanelId::Logs);
+                }
                 self.jump_to_first_error();
             }
             KeyCode::Char('E') => self.toggle_errors_only(),
+            KeyCode::Char('D') => self.open_error_drawer(),
+            KeyCode::Char('x') => self.toggle_failure_card(),
+            KeyCode::Char('v') => self.toggle_jobs_view(),
+            KeyCode::Char(']') if self.focused == PanelId::Logs => self.navigate_group(true),
+            KeyCode::Char('[') if self.focused == PanelId::Logs => self.navigate_group(false),
             KeyCode::Char('w') => {
                 self.log_wrap = !self.log_wrap;
                 if self.log_wrap {
@@ -1409,6 +1936,9 @@ impl App {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.quick_switch_open || self.error_drawer_open {
+            return;
+        }
         if matches!(
             mouse.kind,
             MouseEventKind::Down(button) | MouseEventKind::Drag(button) | MouseEventKind::Up(button)
@@ -1516,10 +2046,24 @@ impl App {
     }
 
     fn jump_to_step(&mut self, job: usize, step: usize) {
-        let Some(step) = self.jobs.get(job).and_then(|job| job.steps.get(step)) else {
+        let Some(name) = self
+            .jobs
+            .get(job)
+            .and_then(|job| job.steps.get(step))
+            .map(|step| step.name.clone())
+        else {
             return;
         };
-        let name = &step.name;
+        self.select_job(job);
+        if self.log_loading {
+            self.pending_step_jump = Some(name);
+            self.focus(PanelId::Logs);
+        } else {
+            self.jump_to_step_line(&name);
+        }
+    }
+
+    fn jump_to_step_line(&mut self, name: &str) {
         if let Some(line) = self.log.find_step_line(name) {
             let message = format!("Jumped to step '{name}' (line {})", line + 1);
             self.focus(PanelId::Logs);
@@ -2099,7 +2643,11 @@ mod tests {
     }
 
     fn press(app: &mut App, code: KeyCode) {
-        assert!(!app.handle_key(KeyEvent::new(code, KeyModifiers::NONE)));
+        press_with(app, code, KeyModifiers::NONE);
+    }
+
+    fn press_with(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        assert!(!app.handle_key(KeyEvent::new(code, modifiers)));
     }
 
     fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
@@ -2135,6 +2683,9 @@ mod tests {
         assert_eq!(app.log.line_count(), 96_000);
         assert_eq!(app.log.first_error(), Some(64_209));
         assert_eq!(app.log_scroll, 64_206);
+        assert!(app.ui_state().failure_banner_visible);
+        assert!(!app.ui_state().failure_card_expanded);
+        assert_eq!(app.ui_state().active_error_index, 0);
         assert!(
             app.status_message
                 .as_deref()
@@ -2181,6 +2732,444 @@ mod tests {
         }
         app.resize(120, 6);
         assert_eq!(app.log_viewport_height(), 1);
+    }
+
+    #[test]
+    fn jobs_view_toggles_at_the_minimum_inner_width_and_preserves_selection() {
+        let mut app = demo();
+        app.select_job(1);
+        let jobs = app.jobs.clone();
+        let log = app.log.clone();
+        assert_eq!(app.ui_state().jobs_view, JobsViewMode::Tree);
+        press(&mut app, KeyCode::Char('v'));
+        assert_eq!(app.ui_state().jobs_view, JobsViewMode::Waterfall);
+        press(&mut app, KeyCode::Char('v'));
+        assert_eq!(app.ui_state().jobs_view, JobsViewMode::Tree);
+
+        app.focus(PanelId::Jobs);
+        app.set_zoom(Some(PanelId::Jobs));
+        for width in [0, WATERFALL_MIN_WIDTH + 1] {
+            app.resize(width, 20);
+            press(&mut app, KeyCode::Char('v'));
+            assert_eq!(app.jobs_view, JobsViewMode::Tree);
+            assert_eq!(
+                app.status_message.as_deref(),
+                Some("Jobs panel too narrow for waterfall (need 32 cols)")
+            );
+        }
+        app.resize(WATERFALL_MIN_WIDTH + 2, 20);
+        press(&mut app, KeyCode::Char('v'));
+        assert_eq!(app.jobs_view, JobsViewMode::Waterfall);
+        assert!(app.status_message.is_none());
+        app.resize(WATERFALL_MIN_WIDTH + 1, 20);
+        press(&mut app, KeyCode::Char('v'));
+        assert_eq!(app.jobs_view, JobsViewMode::Tree);
+        assert_eq!(app.selected_job, 1);
+        assert!(Arc::ptr_eq(&jobs, &app.jobs));
+        assert!(Arc::ptr_eq(&log, &app.log));
+    }
+
+    #[test]
+    fn failure_card_toggles_and_preserves_the_top_line_even_at_the_tail() {
+        let mut app = demo();
+        app.select_run(1);
+        app.set_log(
+            Arc::new(LogIndex::from_text(format!(
+                "{}error: tail",
+                "line\n".repeat(100)
+            ))),
+            true,
+        );
+        let error = app.log.first_error().unwrap();
+        let banner_scroll = app.log_scroll;
+        let banner_height = app.log_viewport_height();
+        assert!(app.log_line_is_visible(error));
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.ui_state().failure_card_expanded);
+        assert_eq!(app.log_scroll, banner_scroll);
+        assert_eq!(app.log_viewport_height(), banner_height - 2);
+
+        press(&mut app, KeyCode::Char('G'));
+        let tail_scroll = app.log_scroll;
+        assert!(app.log_line_is_visible(error));
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.ui_state().failure_banner_visible);
+        assert!(!app.ui_state().failure_card_expanded);
+        assert_eq!(app.log_scroll, tail_scroll);
+        assert!(app.log_scroll > app.last_log_page());
+
+        press(&mut app, KeyCode::Char('g'));
+        assert!(!app.ui_state().failure_banner_visible);
+        assert!(!app.ui_state().failure_card_expanded);
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.ui_state().failure_banner_visible);
+        assert!(app.ui_state().failure_card_expanded);
+        assert_eq!(app.log_scroll, 0);
+        app.focus(PanelId::Logs);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.log_scroll, 1);
+        assert!(!app.ui_state().failure_banner_visible);
+        assert!(!app.ui_state().failure_card_expanded);
+        app.focus(PanelId::Details);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.current_error, Some(error));
+        assert_eq!(app.active_error_index, 0);
+        assert!(app.ui_state().failure_banner_visible);
+        assert!(!app.ui_state().failure_card_expanded);
+    }
+
+    #[test]
+    fn failure_banner_auto_hide_counts_wrapped_rows_and_the_exact_bottom_row() {
+        let mut app = demo();
+        app.select_run(1);
+        app.resize(24, 20);
+        app.focus(PanelId::Logs);
+        app.set_zoom(Some(PanelId::Logs));
+        app.log_wrap = true;
+        let height = usize::from(app.panel_rect(PanelId::Logs).height - 3);
+        for (extra_row, visible) in [(0, true), (1, false)] {
+            let width = 15;
+            let text = format!(
+                "start\n{}\nerror: wrapped\n{}",
+                "x".repeat(width * (height - 1 + extra_row)),
+                "tail\n".repeat(40),
+            );
+            app.set_log(Arc::new(LogIndex::from_text(text)), true);
+            // Establish the pre-scroll position without changing the active error.
+            app.log_scroll = 0;
+            press(&mut app, KeyCode::Down);
+            assert_eq!(app.log_scroll, 1);
+            assert_eq!(app.ui_state().failure_banner_visible, visible);
+        }
+    }
+
+    #[test]
+    fn error_drawer_previews_clamps_confirms_and_cancels_at_both_widths() {
+        let mut app = demo();
+        app.select_run(1);
+        let text = format!(
+            "{}error: first\n{}error: second\n{}error: third\n{}",
+            "line\n".repeat(10),
+            "line\n".repeat(40),
+            "line\n".repeat(40),
+            "line\n".repeat(40),
+        );
+        let log = Arc::new(LogIndex::from_text(text));
+        for width in [120, 180] {
+            app.resize(width, 40);
+            app.set_log(log.clone(), true);
+            app.focus(PanelId::Details);
+            let saved = app.log_scroll;
+            press(&mut app, KeyCode::Char('D'));
+            assert!(app.ui_state().error_drawer_open);
+            assert_eq!(app.focused, PanelId::Logs);
+            assert_eq!(app.error_drawer_saved_scroll, Some(saved));
+            assert_eq!(app.log_scroll, saved);
+            press(&mut app, KeyCode::Up);
+            assert_eq!(app.error_drawer_selected, 0);
+            press(&mut app, KeyCode::Char('j'));
+            assert_eq!(app.ui_state().error_drawer_selected, 1);
+            assert!(app.log_line_is_visible(log.error_lines()[1]));
+            assert_eq!(app.active_error_index, 0);
+            let preview = app.log_scroll;
+            app.search_query = "first".into();
+            app.apply_search_result(SearchResult {
+                generation: app.search_gen,
+                matches: vec![log.error_lines()[0]],
+                jump: true,
+            });
+            assert_eq!(app.search_matches, [log.error_lines()[0]]);
+            assert_eq!(app.log_scroll, preview);
+            app.clear_search();
+            press(&mut app, KeyCode::Char('k'));
+            assert_eq!(app.error_drawer_selected, 0);
+            assert!(app.log_line_is_visible(log.error_lines()[0]));
+            for _ in 0..3 {
+                press(&mut app, KeyCode::Down);
+            }
+            assert_eq!(app.error_drawer_selected, 2);
+            assert!(app.log_line_is_visible(log.error_lines()[2]));
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.error_drawer_open);
+            assert_eq!(app.error_drawer_saved_scroll, None);
+            assert_eq!(app.log_scroll, saved);
+
+            press(&mut app, KeyCode::Char('D'));
+            press(&mut app, KeyCode::Down);
+            let preview = app.log_scroll;
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.error_drawer_open);
+            assert_eq!(app.focused, PanelId::Logs);
+            assert_eq!(app.active_error_index, 1);
+            assert_eq!(app.current_error, Some(log.error_lines()[1]));
+            assert_eq!(app.log_scroll, preview);
+            press(&mut app, KeyCode::Char('D'));
+            assert_eq!(app.error_drawer_selected, 1);
+            press(&mut app, KeyCode::Down);
+            let preview = app.log_scroll;
+            press(&mut app, KeyCode::Char('D'));
+            assert!(!app.error_drawer_open);
+            assert_eq!(app.log_scroll, preview);
+            assert_eq!(app.active_error_index, 1);
+        }
+        app.set_log(Arc::default(), false);
+        press(&mut app, KeyCode::Char('D'));
+        assert!(!app.error_drawer_open);
+        assert_eq!(app.status_message.as_deref(), Some("No errors in this log"));
+    }
+
+    #[test]
+    fn group_navigation_anchors_headers_and_error_and_search_jumps_unfold() {
+        let mut app = demo();
+        app.focus(PanelId::Logs);
+        let text = format!(
+            "intro\n##[group]Build\nsetup\nerror: build\n##[endgroup]\n{}\
+             ##[group]Test\nsetup\nsearch needle\n##[endgroup]\n{}##[group]Empty",
+            "line\n".repeat(35),
+            "line\n".repeat(35),
+        );
+        let log = Arc::new(LogIndex::from_text(text));
+        app.set_log(log.clone(), false);
+        let [build, test, empty] = log.groups() else {
+            panic!("expected three groups");
+        };
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.log_line_at_offset(), Some(build.start_line));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.ui_state().folded_groups.contains(&build.start_line));
+        assert_eq!(app.log_line_at_offset(), Some(build.start_line));
+        assert!(
+            !app.visible_log_indices()
+                .unwrap()
+                .contains(&log.first_error().unwrap())
+        );
+        press(&mut app, KeyCode::Enter);
+        assert!(app.visible_log_indices().is_none());
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.log_line_at_offset(), Some(test.start_line));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.log_line_at_offset(), Some(empty.start_line));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.log_line_at_offset(), Some(empty.start_line));
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.log_line_at_offset(), Some(test.start_line));
+
+        press(&mut app, KeyCode::Char('E'));
+        assert_eq!(
+            app.visible_log_indices(),
+            Some(app.error_context_indices.as_slice())
+        );
+        press(&mut app, KeyCode::Char('e'));
+        assert!(!app.folded_groups.contains(&build.start_line));
+        assert!(app.log_line_is_visible(log.first_error().unwrap()));
+        press(&mut app, KeyCode::Char('/'));
+        for ch in "needle".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.errors_only);
+        assert!(!app.folded_groups.contains(&test.start_line));
+        assert!(app.log_line_is_visible(test.start_line + 2));
+        assert!(app.folded_groups.contains(&empty.start_line));
+        app.set_log(log.clone(), false);
+        assert!(app.folded_groups.contains(&empty.start_line));
+        app.select_job(1);
+        assert!(app.folded_groups.is_empty());
+        assert!(app.visible_log_indices().is_none());
+    }
+
+    #[test]
+    fn drawer_preview_unfolds_and_escape_restores_the_original_source_line() {
+        let mut app = demo();
+        app.focus(PanelId::Logs);
+        let text = format!(
+            "intro\n##[group]Test\nerror: folded\n##[endgroup]\n{}",
+            "line\n".repeat(60),
+        );
+        app.set_log(Arc::new(LogIndex::from_text(text)), false);
+        press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::Enter);
+        app.scroll_log_to(10);
+        let anchor = app.log_line_at_offset();
+        press(&mut app, KeyCode::Char('D'));
+        assert!(app.folded_groups.is_empty());
+        assert!(app.log_line_is_visible(2));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.log_line_at_offset(), anchor);
+        assert!(app.folded_groups.is_empty());
+    }
+
+    #[test]
+    fn quick_switch_filters_ranks_and_selects_only_jobs_and_steps() {
+        use crate::types::RunStatus;
+
+        let mut app = demo();
+        let jobs = Arc::make_mut(&mut app.jobs);
+        let step_shape = jobs[0].steps[0].clone();
+        let fixtures = [
+            (
+                "Release",
+                RunStatus::Completed,
+                Some(Conclusion::Success),
+                "Publish",
+            ),
+            ("Build macOS", RunStatus::InProgress, None, "Compile"),
+            (
+                "Build Linux",
+                RunStatus::Completed,
+                Some(Conclusion::Failure),
+                "Unit Tests",
+            ),
+            (
+                "Package",
+                RunStatus::Completed,
+                Some(Conclusion::Success),
+                "Archive",
+            ),
+        ];
+        for (job, (name, status, conclusion, step)) in jobs.iter_mut().zip(fixtures) {
+            job.name = name.into();
+            job.status = status;
+            job.conclusion = conclusion;
+            job.steps = vec![crate::types::JobStep {
+                name: step.into(),
+                status,
+                conclusion,
+                ..step_shape.clone()
+            }];
+        }
+        let linux_id = jobs[2].id;
+        app.cache_log(
+            linux_id,
+            IndexedLog::from_text(format!(
+                "{}##[group]Unit Tests\nerror: failed\n##[endgroup]\n{}",
+                "line\n".repeat(40),
+                "line\n".repeat(40),
+            )),
+        );
+        app.set_log(Arc::new(LogIndex::from_text("line\n".repeat(100))), false);
+        let open = |app: &mut App| press_with(app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        let type_query = |app: &mut App, query: &str| {
+            for ch in query.chars() {
+                press(app, KeyCode::Char(ch));
+            }
+        };
+
+        for panel in PanelId::ALL {
+            app.focus(panel);
+            app.scroll_log_to(15);
+            open(&mut app);
+            assert!(app.ui_state().quick_switch_open);
+            let ranked: Vec<_> = app
+                .ui_state()
+                .quick_switch_items
+                .iter()
+                .map(|item| (item.job_index, item.step_index))
+                .collect();
+            assert_eq!(
+                ranked,
+                [
+                    (2, None),
+                    (2, Some(0)),
+                    (1, None),
+                    (1, Some(0)),
+                    (0, None),
+                    (0, Some(0)),
+                    (3, None),
+                    (3, Some(0)),
+                ]
+            );
+            press_with(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
+            press(&mut app, KeyCode::Down);
+            assert_eq!(app.ui_state().quick_switch_selected, 2);
+            press_with(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+            press(&mut app, KeyCode::Up);
+            assert_eq!(app.quick_switch_selected, 0);
+            type_query(&mut app, "qquit");
+            assert!(app.quick_switch_items.is_empty());
+            press(&mut app, KeyCode::Enter);
+            assert!(app.quick_switch_open);
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.quick_switch_open);
+            assert_eq!(app.focused, panel);
+            assert_eq!(app.selected_job, 0);
+            assert_eq!(app.log_scroll, 15);
+        }
+
+        open(&mut app);
+        type_query(&mut app, "mAc");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_job, 1);
+        assert_eq!(app.focused, PanelId::Jobs);
+        open(&mut app);
+        for _ in 0..9 {
+            press(&mut app, KeyCode::Down);
+        }
+        assert_eq!(app.quick_switch_selected, 7);
+        type_query(&mut app, "LiN uNiTx");
+        assert!(app.quick_switch_items.is_empty());
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.quick_switch_selected, 0);
+        assert_eq!(app.quick_switch_items.len(), 1);
+        assert_eq!(app.quick_switch_items[0].step_index, Some(0));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_job, 2);
+        assert_eq!(app.focused, PanelId::Logs);
+        assert_eq!(app.log_line_at_offset(), Some(40));
+        assert!(app.pending_step_jump.is_none());
+    }
+
+    #[test]
+    fn quick_switch_waits_for_the_selected_github_log_and_ignores_stale_replies() {
+        let now = fixed_time();
+        let demo = DemoCluster::new(now);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            Source::GitHub(GitHubRequests::new(tx)),
+            DEMO_REPO.into(),
+            now,
+        );
+        app.set_terminal_area(BENCH_AREA);
+        app.apply_runs(demo.runs().to_vec());
+        app.apply_jobs(demo.jobs_for_run(app.run_selection().unwrap().id).into());
+        let initial = foreground_log(app.job_selection().unwrap());
+        let name = app.jobs[1].steps[0].name.clone();
+        press_with(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        app.quick_switch_selected = app
+            .quick_switch_items
+            .iter()
+            .position(|item| item.job_index == 1 && item.step_index == Some(0))
+            .unwrap();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_job, 1);
+        assert_eq!(app.focused, PanelId::Logs);
+        assert!(app.log_loading);
+        assert_eq!(app.pending_step_jump.as_deref(), Some(name.as_str()));
+
+        for request in [initial, foreground_log(app.job_selection().unwrap())] {
+            app.handle_app_event(AppEvent {
+                result: FetchResult::Log(
+                    request,
+                    Ok(IndexedLog::from_text(format!(
+                        "{}##[group]{name}\n##[endgroup]\n{}",
+                        "before\n".repeat(31),
+                        "after\n".repeat(40),
+                    ))),
+                ),
+                rate_limit: RateLimit::default(),
+                retry_at: None,
+            });
+            if request == initial {
+                assert!(app.log_loading);
+                assert_eq!(app.pending_step_jump.as_deref(), Some(name.as_str()));
+            }
+        }
+        assert!(!app.log_loading);
+        assert!(app.pending_step_jump.is_none());
+        assert_eq!(app.log_line_at_offset(), Some(31));
     }
 
     #[test]
@@ -2248,11 +3237,17 @@ mod tests {
         press(&mut app, KeyCode::Char('e'));
         let first_error = app.log.first_error().unwrap();
         assert_eq!(app.current_error, Some(first_error));
+        app.focus(PanelId::Logs);
+        press(&mut app, KeyCode::Down);
+        assert!(app.ui_state().failure_banner_visible);
 
         press(&mut app, KeyCode::Char('n'));
         assert_eq!(app.current_error, Some(app.log.error_lines()[1]));
+        assert_eq!(app.ui_state().active_error_index, 1);
+        assert!(app.ui_state().failure_banner_visible);
         press(&mut app, KeyCode::Char('N'));
         assert_eq!(app.current_error, Some(first_error));
+        assert_eq!(app.ui_state().active_error_index, 0);
         press(&mut app, KeyCode::Char('N'));
         assert_eq!(app.current_error, app.log.error_lines().last().copied());
 
@@ -2299,18 +3294,19 @@ mod tests {
         press(&mut app, KeyCode::Char('g'));
         press(&mut app, KeyCode::PageUp);
         assert_eq!(app.log_scroll, 0);
+        let page = app.log_viewport_height();
         press(&mut app, KeyCode::PageDown);
-        assert_eq!(app.log_scroll, app.log_viewport_height());
+        assert_eq!(app.log_scroll, page);
+        let page_up = app.log_viewport_height();
         assert!(!app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
-        assert_eq!(app.log_scroll, 0);
+        assert_eq!(app.log_scroll, page.saturating_sub(page_up));
+        press(&mut app, KeyCode::Char('g'));
         assert!(!app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)));
         press(&mut app, KeyCode::Up);
-        assert_eq!(app.log_scroll, app.log_viewport_height() - 1);
+        assert_eq!(app.log_scroll, page - 1);
         press(&mut app, KeyCode::Char('G'));
-        assert_eq!(
-            app.log_scroll,
-            app.log.line_count() - app.log_viewport_height()
-        );
+        assert_eq!(app.log_scroll, app.last_log_page());
+        assert!(app.log_line_is_visible(app.log.line_count() - 1));
 
         press(&mut app, KeyCode::Right);
         assert_eq!(app.log_hscroll, 4);
@@ -2618,6 +3614,12 @@ mod tests {
             Some(format!("Jumped to step '{name}' (line {})", line + 1))
         );
 
+        press(&mut app, KeyCode::Enter);
+        assert!(app.folded_groups.contains(&line));
+        left_click(&mut app, x, step_row);
+        assert!(!app.folded_groups.contains(&line));
+        assert_eq!(app.log_line_at_offset(), Some(line));
+
         app.set_log(Arc::default(), false);
         left_click(&mut app, x, step_row);
         assert_eq!(app.focused, PanelId::Jobs);
@@ -2870,9 +3872,19 @@ mod tests {
         assert_eq!(app.selected_run, 0);
 
         let jobs = app.panel_rect(PanelId::Jobs);
-        left_click(&mut app, jobs.x + 2, jobs.y + 4);
+        let column = jobs.x + 2;
+        let row_of = |app: &App, hit| {
+            (jobs.y..jobs.bottom())
+                .find(|&row| {
+                    ui::list_hit_at(PanelId::Jobs, jobs, column, row, &app.ui_state()) == Some(hit)
+                })
+                .unwrap()
+        };
+        let step_row = row_of(&app, ListHit::Step { job: 0, step: 0 });
+        left_click(&mut app, column, step_row);
         assert_eq!(app.selected_job, 0);
-        left_click(&mut app, jobs.x + 2, jobs.y + 8);
+        let job_row = row_of(&app, ListHit::Job(1));
+        left_click(&mut app, column, job_row);
         assert_eq!(app.selected_job, 1);
         assert_eq!(app.focused, PanelId::Jobs);
         assert!(app.jobs[1].is_active());
