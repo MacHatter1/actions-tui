@@ -284,4 +284,3 @@ pub struct UiState<'a> {
     pub last_frame_us: u64,
     pub idle_mode: bool,
 }
-
