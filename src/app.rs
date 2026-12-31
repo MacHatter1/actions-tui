@@ -30,12 +30,15 @@ use ratatui::{
     Terminal,
     backend::{CrosstermBackend, TestBackend},
     layout::{Position, Rect},
+    style::Style,
+    text::Span,
 };
 use tokio::{
     sync::mpsc,
     task::JoinHandle,
     time::{self, Instant as TokioInstant, Interval, MissedTickBehavior},
 };
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     demo::{DemoCluster, generate_96k_log},
@@ -52,6 +55,7 @@ const LOG_CACHE_SIZE: usize = 8;
 const LOG_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const BLOCKING_SEARCH_THRESHOLD: usize = 5_000;
 const ERROR_CONTEXT: usize = 3;
+const MAX_OSC52_BYTES: usize = 64 * 1024;
 const TITLE_DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const REFRESHING: &str = "Refreshing GitHub Actions";
 const BENCH_FRAMES: usize = 200;
@@ -350,6 +354,7 @@ pub struct App {
     search_editing: bool,
     search_matches: Vec<usize>,
     current_search_match: Option<usize>,
+    search_match_to_restore: Option<usize>,
     search_gen: u64,
     pending_search: Option<bool>,
     search_task: Option<JoinHandle<SearchResult>>,
@@ -399,6 +404,7 @@ impl App {
             search_editing: false,
             search_matches: Vec::new(),
             current_search_match: None,
+            search_match_to_restore: None,
             search_gen: 0,
             pending_search: None,
             search_task: None,
@@ -481,6 +487,10 @@ impl App {
         self.runs.iter().any(WorkflowRun::is_active) || self.jobs.iter().any(Job::is_active)
     }
 
+    fn has_live_activity(&self) -> bool {
+        self.log_loading || self.active_runs_or_jobs()
+    }
+
     pub fn has_active_work(&self) -> bool {
         self.active_runs_or_jobs()
             || matches!(&self.source, Source::GitHub(requests) if requests.has_work())
@@ -493,7 +503,7 @@ impl App {
     }
 
     fn tick(&mut self, now: DateTime<Utc>) {
-        if !self.idle_mode {
+        if self.has_live_activity() {
             self.spinner_frame = self.spinner_frame.wrapping_add(1);
             self.dirty = true;
         }
@@ -717,12 +727,19 @@ impl App {
 
     fn set_log(&mut self, log: Arc<LogIndex>, jump_on_load: bool) {
         let previous_line = self.log_line_at_offset();
+        let selected_match_line = if jump_on_load {
+            None
+        } else {
+            self.current_search_match
+                .and_then(|index| self.search_matches.get(index).copied())
+                .or(self.search_match_to_restore)
+        };
         self.log = log;
         if self.errors_only {
             self.error_context_indices = self.log.error_context_lines(ERROR_CONTEXT);
         }
         self.log_loading = false;
-        self.index_search(false);
+        self.index_search(false, selected_match_line);
         if jump_on_load {
             self.log_scroll = 0;
             self.current_error = None;
@@ -941,6 +958,7 @@ impl App {
             self.log_scroll = offset;
             self.current_error = None;
             self.current_search_match = None;
+            self.search_match_to_restore = None;
             self.dirty = true;
         }
     }
@@ -984,8 +1002,34 @@ impl App {
     }
 
     fn jump_to_error(&mut self, line: usize) {
-        let context = ERROR_CONTEXT.min(self.log_viewport_height().saturating_sub(1));
-        self.scroll_log_to(self.log_offset_for_line(line).saturating_sub(context));
+        let rect = self.panel_rect(PanelId::Logs);
+        let mut remaining = usize::from(rect.height.saturating_sub(3));
+        // Match the log renderer's borders, minimap column, and line-number gutter.
+        let body_width = rect.width.saturating_sub(2);
+        let gutter = self.log.line_count().max(1).ilog10() as u16 + 5;
+        let width = usize::from(body_width.saturating_sub(gutter + u16::from(body_width >= 8)));
+        let indices = self.visible_log_indices();
+        let mut start = self.log_offset_for_line(line);
+        // The error filter always retains up to ERROR_CONTEXT consecutive lines before an error.
+        for position in (start.saturating_sub(ERROR_CONTEXT)..start).rev() {
+            if remaining == 0 {
+                break;
+            }
+            let index = indices.map_or(position, |indices| indices[position]);
+            let rows = if self.log_wrap && width > 0 {
+                self.log
+                    .clean_line_with_timestamp(index, self.show_timestamps)
+                    .map_or(1, |text| wrapped_context_rows(&text, width, remaining))
+            } else {
+                1
+            };
+            if rows > remaining {
+                break;
+            }
+            start = position;
+            remaining -= rows;
+        }
+        self.scroll_log_to(start);
         self.current_error = Some(line);
     }
 
@@ -1033,13 +1077,15 @@ impl App {
         self.pending_search = None;
         self.search_matches.clear();
         self.current_search_match = None;
+        self.search_match_to_restore = None;
     }
 
-    fn index_search(&mut self, jump: bool) {
+    fn index_search(&mut self, jump: bool, selected_match_line: Option<usize>) {
         self.reset_search_results();
         if self.search_editing || self.search_query.is_empty() {
             return;
         }
+        self.search_match_to_restore = selected_match_line;
         const BLOCKING_SEARCH_BYTES: usize = 256 * 1024;
         if (self.log.line_count() > BLOCKING_SEARCH_THRESHOLD
             || self.log.raw_bytes_len() > BLOCKING_SEARCH_BYTES)
@@ -1075,6 +1121,10 @@ impl App {
     fn apply_search_result(&mut self, result: SearchResult) {
         if result.generation == self.search_gen {
             self.search_matches = result.matches;
+            if let Some(line) = self.search_match_to_restore.take() {
+                let index = self.search_matches.partition_point(|&item| item < line);
+                self.current_search_match = (index < self.search_matches.len()).then_some(index);
+            }
             if result.jump {
                 self.navigate_log_match(true);
             }
@@ -1111,7 +1161,7 @@ impl App {
             KeyCode::Esc => self.clear_search(),
             KeyCode::Enter => {
                 self.search_editing = false;
-                self.index_search(true);
+                self.index_search(true, None);
                 self.dirty = true;
             }
             KeyCode::Backspace => self.dirty |= self.search_query.pop().is_some(),
@@ -1300,17 +1350,24 @@ impl App {
     }
 
     fn layout_changed(&mut self, message: String) {
-        self.persist_layout();
         self.clamp_log_scroll();
         self.set_status(Some(message));
+        self.persist_layout();
         self.dirty = true;
     }
 
-    fn persist_layout(&self) {
-        if !cfg!(test)
-            && let Some(path) = &self.layout_path
-        {
-            let _ = self.layout.save_to_path(path);
+    fn save_layout(&self) -> Result<()> {
+        if let Some(path) = &self.layout_path {
+            self.layout
+                .save_to_path(path)
+                .context("Could not save layout")?;
+        }
+        Ok(())
+    }
+
+    fn persist_layout(&mut self) {
+        if let Err(error) = self.save_layout() {
+            self.set_status(Some(format!("{error}: {}", error.root_cause())));
         }
     }
 
@@ -1528,15 +1585,41 @@ impl App {
             self.set_status(Some("Clipboard copy needs a terminal".into()));
             return;
         }
+        let (sequence, truncated) = encode_osc52(&text);
         let result = stdout
-            .write_all(encode_osc52(&text).as_bytes())
+            .write_all(sequence.as_bytes())
             .and_then(|()| stdout.flush());
         let message = match result {
-            Ok(()) => "Copied to clipboard".into(),
+            Ok(()) if truncated => "Sent to terminal clipboard (OSC-52), text truncated".into(),
+            Ok(()) => "Sent to terminal clipboard (OSC-52)".into(),
             Err(error) => format!("Could not copy to clipboard: {error}"),
         };
         self.set_status(Some(message));
     }
+}
+
+fn wrapped_context_rows(text: &str, width: usize, budget: usize) -> usize {
+    let text = Span::raw(text);
+    let (mut rows, mut column) = (1, 0);
+    for grapheme in text.styled_graphemes(Style::default()) {
+        let symbol = grapheme.symbol;
+        if symbol.chars().any(char::is_control) {
+            continue;
+        }
+        let cells = symbol.width();
+        if cells > width {
+            continue;
+        }
+        if column + cells > width {
+            rows += 1;
+            if rows > budget {
+                break;
+            }
+            column = 0;
+        }
+        column += cells;
+    }
+    rows
 }
 
 fn browser_url(text: &str) -> Option<reqwest::Url> {
@@ -1585,8 +1668,11 @@ fn open_browser(url: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn encode_osc52(text: &str) -> String {
+fn encode_osc52(text: &str) -> (String, bool) {
     const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let end = text.floor_char_boundary(MAX_OSC52_BYTES);
+    let truncated = end < text.len();
+    let text = &text[..end];
     let mut sequence = String::with_capacity(8 + text.len().div_ceil(3) * 4);
     sequence.push_str("\x1b]52;c;");
     for chunk in text.as_bytes().chunks(3) {
@@ -1611,7 +1697,7 @@ fn encode_osc52(text: &str) -> String {
         }
     }
     sequence.push('\x07');
-    sequence
+    (sequence, truncated)
 }
 
 fn count_with_commas(count: usize) -> String {
@@ -1825,7 +1911,9 @@ async fn run_terminal(
             }
         }
     }
-    app.finish_divider_resize();
+    if app.active_divider.is_some() {
+        app.save_layout()?;
+    }
     Ok(())
 }
 
@@ -1835,7 +1923,7 @@ fn update_timers(
     poll_at: &mut Option<TokioInstant>,
     poll_interval: Duration,
 ) {
-    if app.idle_mode {
+    if !app.has_live_activity() {
         *tick = None;
     } else if tick.is_none() {
         let period = Duration::from_secs(1);
@@ -2396,6 +2484,55 @@ mod tests {
     }
 
     #[test]
+    fn error_jump_keeps_the_error_visible_after_wrapped_context() {
+        let mut app = demo();
+        app.resize(20, 12);
+        app.set_zoom(Some(PanelId::Logs));
+        let logs = app.panel_rect(PanelId::Logs);
+        let height = app.log_viewport_height();
+        // A 20-column panel leaves 11 text columns for a log with 22 source lines.
+        let text_width = 11;
+        let mut terminal = Terminal::new(TestBackend::new(20, 12)).unwrap();
+
+        for (wrap, filtered, context_rows, start) in [
+            (false, false, height, 0),
+            (true, false, height, 1),
+            (true, true, height, 1),
+            (true, false, height - 1, 0),
+            (true, true, height - 1, 0),
+            (true, true, 0, 0),
+        ] {
+            app.log_wrap = wrap;
+            app.errors_only = filtered;
+            app.set_log(
+                Arc::new(LogIndex::from_text(format!(
+                    "{}\nerror: hit\n{}",
+                    "x".repeat(text_width * context_rows),
+                    "tail\n".repeat(20),
+                ))),
+                false,
+            );
+            press(&mut app, KeyCode::Char('e'));
+            assert_eq!(app.log_line_at_offset(), Some(start));
+            terminal
+                .draw(|frame| ui::render(frame, &app.ui_state()))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert!((logs.y + 1..logs.bottom() - 1).any(|y| {
+                (logs.x + 1..logs.right() - 1)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("error: hit")
+            }));
+        }
+
+        app.resize(0, 0);
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(app.current_error, Some(1));
+        assert_eq!(app.log_line_at_offset(), Some(1));
+    }
+
+    #[test]
     fn log_wrap_timestamps_and_follow_track_the_viewport() {
         let mut app = demo();
         app.focus(PanelId::Logs);
@@ -2551,7 +2688,7 @@ mod tests {
         );
         assert_eq!(app.clipboard_text().as_deref(), Some("setup"));
         app.search_query = "process".into();
-        app.index_search(true);
+        app.index_search(true, None);
         assert_eq!(app.clipboard_text().as_deref(), Some("process"));
         app.set_log(Arc::default(), false);
         assert_eq!(app.clipboard_text().as_deref(), app.selected_url());
@@ -2575,7 +2712,10 @@ mod tests {
             ("foo", "Zm9v"),
             ("🦀", "8J+mgA=="),
         ] {
-            assert_eq!(encode_osc52(plain), format!("\x1b]52;c;{encoded}\x07"));
+            assert_eq!(
+                encode_osc52(plain),
+                (format!("\x1b]52;c;{encoded}\x07"), false)
+            );
         }
         for url in [
             "https://github.com/o/r?a=1&b=2",
@@ -2596,6 +2736,46 @@ mod tests {
         ] {
             assert!(browser_url(url).is_none(), "{url}");
         }
+    }
+
+    #[test]
+    fn caps_osc52_payload_at_a_utf8_boundary() {
+        let prefix = "a".repeat(MAX_OSC52_BYTES - 1);
+        let (sequence, truncated) = encode_osc52(&format!("{prefix}🦀"));
+        assert!(truncated);
+        assert_eq!((sequence, false), encode_osc52(&prefix));
+
+        let exact = "🦀".repeat(MAX_OSC52_BYTES / '🦀'.len_utf8());
+        let (sequence, truncated) = encode_osc52(&exact);
+        assert!(!truncated);
+        assert_eq!(sequence.len(), 8 + MAX_OSC52_BYTES.div_ceil(3) * 4);
+        assert_eq!(encode_osc52(&format!("{exact}x")), (sequence, true));
+    }
+
+    #[test]
+    fn shows_layout_save_failures_after_keyboard_and_divider_changes() {
+        let mut app = demo();
+        app.layout_path = Some(std::env::current_exe().unwrap().join("layout.json"));
+        press(&mut app, KeyCode::Char('R'));
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .starts_with("Could not save layout")
+        );
+
+        app.set_status(None);
+        let runs = app.panel_rect(PanelId::Runs);
+        let (column, row) = (runs.right(), runs.y + runs.height / 2);
+        left_click(&mut app, column, row);
+        assert!(app.active_divider.is_some());
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), column, row);
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .starts_with("Could not save layout")
+        );
     }
 
     #[test]
@@ -3039,6 +3219,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cooldown_without_live_activity_does_not_redraw_on_tick() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let now = fixed_time();
+        let mut app = App::new(
+            Source::GitHub(GitHubRequests::new(tx)),
+            DEMO_REPO.into(),
+            now,
+        );
+        let poll_interval = Duration::from_secs(5);
+        app.handle_app_event(AppEvent {
+            result: FetchResult::Runs(Err(anyhow::anyhow!("HTTP 429"))),
+            rate_limit: RateLimit::default(),
+            retry_at: Some(TokioInstant::now() + Duration::from_secs(30)),
+        });
+        assert!(app.has_active_work());
+        assert!(!app.has_live_activity());
+        app.spinner_frame = 7;
+        app.dirty = false;
+        app.tick(now + chrono::Duration::seconds(1));
+        assert_eq!(app.spinner_frame, 7);
+        assert!(!app.dirty);
+
+        let mut tick = Some(time::interval(Duration::from_secs(1)));
+        let mut poll_at = None;
+        update_timers(&app, &mut tick, &mut poll_at, poll_interval);
+        assert!(tick.is_none() && poll_at.is_none());
+
+        app.log_loading = true;
+        update_timers(&app, &mut tick, &mut poll_at, poll_interval);
+        assert!(tick.is_some() && poll_at.is_none());
+        app.tick(now + chrono::Duration::seconds(2));
+        assert_eq!(app.spinner_frame, 8);
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn log_refresh_preserves_search_selection_by_source_line() {
+        let mut app = demo();
+        app.search_query = "hit".into();
+        let log = |text: &str| Arc::new(LogIndex::from_text(text.into()));
+        app.set_log(log("hit\nsetup\nhit\nhit"), false);
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.current_search_match, Some(1));
+
+        app.set_log(log("setup\nsetup\nhit\nhit"), false);
+        assert_eq!(app.search_matches, [2, 3]);
+        assert_eq!(app.current_search_match, Some(0));
+
+        app.set_log(log("hit\nsetup\nsetup\nhit\nhit"), false);
+        assert_eq!(app.search_matches, [0, 3, 4]);
+        assert_eq!(app.current_search_match, Some(1));
+
+        app.set_log(log("hit\nsetup"), false);
+        assert_eq!(app.search_matches, [0]);
+        assert_eq!(app.current_search_match, None);
+        app.set_log(Arc::default(), false);
+        assert!(app.search_matches.is_empty());
+        assert_eq!(app.current_search_match, None);
+    }
+
+    #[tokio::test]
+    async fn overlapping_log_refreshes_keep_the_search_selection_until_the_latest_result() {
+        let mut app = demo();
+        app.search_query = "hit".into();
+        app.set_log(
+            Arc::new(LogIndex::from_text("hit\nsetup\nhit".into())),
+            false,
+        );
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.current_search_match, Some(1));
+
+        let tail = "tail\n".repeat(BLOCKING_SEARCH_THRESHOLD);
+        app.set_log(
+            Arc::new(LogIndex::from_text(format!("setup\nhit\n{tail}"))),
+            false,
+        );
+        app.set_log(
+            Arc::new(LogIndex::from_text(format!("setup\nsetup\nhit\n{tail}"))),
+            false,
+        );
+        let stale = app.search_task.take().unwrap().await.unwrap();
+        app.apply_search_result(stale);
+        assert_eq!(app.current_search_match, None);
+        app.start_pending_search();
+        let latest = app.search_task.take().unwrap().await.unwrap();
+        app.apply_search_result(latest);
+        assert_eq!(app.search_matches, [2]);
+        assert_eq!(app.current_search_match, Some(0));
+    }
+
+    #[tokio::test]
     async fn large_search_ignores_stale_results_and_keeps_the_latest_query() {
         let mut app = demo();
         app.search_query = "exact".into();
@@ -3068,7 +3341,7 @@ mod tests {
             )),
             false,
         );
-        app.index_search(true);
+        app.index_search(true, None);
         let old_result = app.search_task.take().unwrap().await.unwrap();
         app.apply_search_result(old_result);
         assert!(app.search_matches.is_empty());

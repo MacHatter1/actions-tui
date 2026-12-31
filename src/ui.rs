@@ -839,12 +839,10 @@ fn render_logs(frame: &mut Frame<'_>, area: Rect, state: &UiState<'_>, palette: 
         };
         let base = Style::new().fg(foreground).bg(background);
         let line = LogLine::parse(raw, base);
-        let highlight = query.as_deref().filter(|_| is_match).map(|query| {
-            (
-                match_ranges(&line.text, query),
-                if is_active { ACTIVE_MATCH } else { OTHER_MATCH },
-            )
-        });
+        let highlight = query
+            .as_deref()
+            .filter(|_| is_match)
+            .map(|query| (query, if is_active { ACTIVE_MATCH } else { OTHER_MATCH }));
         let right_area = Rect {
             y: body.y + used_rows,
             height: body.height - used_rows,
@@ -955,7 +953,7 @@ struct LogLine<'a> {
 
 impl<'a> LogLine<'a> {
     fn parse(raw: &'a str, base: Style) -> Self {
-        let Some((prefix, mut rest)) = raw.split_once('\x1b') else {
+        let Some(escape) = memchr::memchr(0x1b, raw.as_bytes()) else {
             return Self {
                 text: Cow::Borrowed(raw),
                 base,
@@ -963,7 +961,8 @@ impl<'a> LogLine<'a> {
             };
         };
         let mut text = String::with_capacity(raw.len());
-        text.push_str(prefix);
+        text.push_str(&raw[..escape]);
+        let mut rest = &raw[escape + 1..];
         let mut style_changes = Vec::new();
         let mut style = Style::new();
         loop {
@@ -975,12 +974,12 @@ impl<'a> LogLine<'a> {
                     style_changes.push((text.len(), base.patch(style)));
                 }
             }
-            let Some((segment, next)) = tail.split_once('\x1b') else {
+            let Some(escape) = memchr::memchr(0x1b, tail.as_bytes()) else {
                 text.push_str(tail);
                 break;
             };
-            text.push_str(segment);
-            rest = next;
+            text.push_str(&tail[..escape]);
+            rest = &tail[escape + 1..];
         }
         Self {
             text: Cow::Owned(text),
@@ -1125,22 +1124,58 @@ fn match_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
             .collect();
     }
 
-    let offsets: Vec<_> = text
+    let mut offsets = text
         .char_indices()
         .scan(0, |folded_offset, (original, ch)| {
             let offset = (*folded_offset, original);
             *folded_offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
             Some(offset)
         })
-        .chain(std::iter::once((folded.len(), text.len())))
-        .collect();
+        .peekable();
+    let mut original = 0;
     matches
         .map(|(start, _)| {
-            let first = offsets.partition_point(|&(offset, _)| offset <= start) - 1;
-            let end = offsets.partition_point(|&(offset, _)| offset < start + query.len());
-            offsets[first].1..offsets[end].1
+            while let Some((_, offset)) = offsets.next_if(|&(folded, _)| folded <= start) {
+                original = offset;
+            }
+            let first = original;
+            while let Some((_, offset)) =
+                offsets.next_if(|&(folded, _)| folded < start + query.len())
+            {
+                original = offset;
+            }
+            first..offsets.peek().map_or(text.len(), |&(_, offset)| offset)
         })
         .collect()
+}
+
+const MATCH_WINDOW_BYTES: usize = 256;
+const MAX_MATCH_CONTEXT_BYTES: usize = 4 * 1024;
+
+fn visible_match_window(
+    text: &str,
+    query: &str,
+    start: usize,
+    previous_end: usize,
+) -> (Vec<Range<usize>>, usize) {
+    // Include clipped matches on either side. A lowercase byte can represent up to four input
+    // bytes, so bound the extra context independently of the log line length.
+    let context = query.len().saturating_mul(4).min(MAX_MATCH_CONTEXT_BYTES);
+    let from = text
+        .ceil_char_boundary(start.saturating_sub(context))
+        .max(previous_end);
+    let end = text.ceil_char_boundary(start.saturating_add(MATCH_WINDOW_BYTES));
+    let through = text.ceil_char_boundary(end.saturating_add(context));
+    let mut ranges = match_ranges(&text[from..through], query);
+    ranges.retain_mut(|range| {
+        range.start += from;
+        range.end += from;
+        range.start < end && range.end > start
+    });
+
+    // Resume past any match already highlighted across this window's right edge.
+    let next = ranges.last().map_or(end, |range| end.max(range.end));
+    (ranges, next)
 }
 
 fn render_log_text(
@@ -1148,7 +1183,7 @@ fn render_log_text(
     area: Rect,
     gutter: u16,
     line: &LogLine<'_>,
-    highlight: Option<(Vec<Range<usize>>, Style)>,
+    highlight: Option<(&str, Style)>,
     horizontal_scroll: Option<usize>,
     follow_tail: bool,
 ) -> u16 {
@@ -1162,8 +1197,8 @@ fn render_log_text(
         return 1;
     }
 
-    let (matches, match_style) = highlight.unwrap_or_default();
-    let mut matches = matches.iter().peekable();
+    let mut matches = Vec::<Range<usize>>::new().into_iter().peekable();
+    let mut next_match_window = 0;
     let mut changes = line.style_changes.iter().peekable();
     let mut style = line.base;
     let mut skip = horizontal_scroll.unwrap_or(0);
@@ -1204,22 +1239,28 @@ fn render_log_text(
         while let Some(&(_, next)) = changes.next_if(|&&(offset, _)| offset <= start) {
             style = next;
         }
-        while matches.next_if(|range| range.end <= start).is_some() {}
-        let style = if matches
-            .peek()
-            .is_some_and(|range| range.start < start + symbol.len())
-        {
-            match_style
-        } else {
-            style
-        };
-        let span = Span::styled(symbol, style);
+        let mut glyph_style = style;
+        if let Some((query, match_style)) = highlight {
+            if start >= next_match_window {
+                let (ranges, next) =
+                    visible_match_window(&line.text, query, start, next_match_window);
+                matches = ranges.into_iter().peekable();
+                next_match_window = next;
+            }
+            while matches.next_if(|range| range.end <= start).is_some() {}
+            if matches
+                .peek()
+                .is_some_and(|range| range.start < start + symbol.len())
+            {
+                glyph_style = match_style;
+            }
+        }
         buffer.set_stringn(
             area.x + gutter + x as u16,
             area.y + y,
-            span.content,
+            symbol,
             cells,
-            span.style,
+            glyph_style,
         );
         x += cells;
     }
@@ -2183,6 +2224,73 @@ mod tests {
         assert_eq!(buffer[(6, 4)].bg, ACTIVE_MATCH.bg.unwrap());
         assert_eq!(buffer[(7, 4)].symbol(), "X");
         assert_eq!(buffer[(7, 4)].bg, ACTIVE_MATCH.bg.unwrap());
+    }
+
+    #[test]
+    fn highlights_a_visible_window_of_a_long_non_ascii_line() {
+        let layout = PanelLayout::default_layout();
+        let log = LogIndex::from_text(format!("é{}", "a".repeat(1024 * 1024)));
+        let text = log.raw_line(0).unwrap();
+        let (ranges, next) = visible_match_window(text, "a", 0, 0);
+        assert_eq!(next, MATCH_WINDOW_BYTES);
+        assert_eq!(ranges.len(), MATCH_WINDOW_BYTES - "é".len());
+
+        let state = UiState {
+            zoomed: Some(PanelId::Logs),
+            search_query: "a",
+            search_matches: &[0],
+            current_search_match: Some(0),
+            ..empty_state(&layout, &log)
+        };
+        let start = std::time::Instant::now();
+        let buffer = draw(50, 9, &state);
+        eprintln!("long line render: {} µs", start.elapsed().as_micros());
+        assert_eq!(buffer[(6, 2)].symbol(), "é");
+        assert_eq!(buffer[(6, 2)].bg, Color::Reset);
+        for x in 7..48 {
+            assert_eq!(buffer[(x, 2)].symbol(), "a");
+            assert_eq!(buffer[(x, 2)].bg, ACTIVE_MATCH.bg.unwrap());
+        }
+    }
+
+    #[test]
+    fn highlights_matches_crossing_window_and_viewport_edges() {
+        let boundary = MATCH_WINDOW_BYTES;
+        let text = format!("{}AbAb", ".".repeat(boundary - 1));
+        let (ranges, next) = visible_match_window(&text, "ab", 0, 0);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], boundary - 1..boundary + 1);
+        assert_eq!(next, boundary + 1);
+        let (ranges, _) = visible_match_window(&text, "ab", next, next);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], boundary + 1..boundary + 3);
+
+        let line = LogLine::parse("éaB!cdAB!", Style::new());
+        let area = Rect::new(0, 0, 2, 2);
+        for (scroll, follow, cells) in [
+            (Some(2), false, &[(0, 0)][..]),
+            (None, false, &[(1, 0), (0, 1)]),
+            (None, true, &[(0, 0), (1, 0)]),
+        ] {
+            let mut buffer = Buffer::empty(area);
+            render_log_text(
+                &mut buffer,
+                area,
+                0,
+                &line,
+                Some(("ab", ACTIVE_MATCH)),
+                scroll,
+                follow,
+            );
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    assert_eq!(
+                        buffer[(x, y)].bg == ACTIVE_MATCH.bg.unwrap(),
+                        cells.contains(&(x, y))
+                    );
+                }
+            }
+        }
     }
 
     #[test]

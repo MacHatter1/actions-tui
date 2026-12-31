@@ -1,5 +1,9 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use anyhow::{Context, ensure};
 use ratatui::layout::{Position, Rect};
@@ -9,6 +13,7 @@ use crate::types::PanelId;
 
 const MIN_SPLIT_RATIO: f32 = 0.15;
 const MAX_SPLIT_RATIO: f32 = 0.85;
+const MAX_LAYOUT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitAxis {
@@ -120,24 +125,24 @@ impl LayoutNode {
         path.pop();
 
         child_divider.or_else(|| {
-            let on_seam = match axis {
-                SplitAxis::Horizontal => {
-                    first_area.width > 0
-                        && second_area.width > 0
-                        && (first_area.right().saturating_sub(1)..=second_area.x)
-                            .contains(&position.x)
-                }
-                SplitAxis::Vertical => {
-                    first_area.height > 0
-                        && second_area.height > 0
-                        && (first_area.bottom().saturating_sub(1)..=second_area.y)
-                            .contains(&position.y)
-                }
+            let (coordinate, second_origin, nonempty) = match axis {
+                SplitAxis::Horizontal => (
+                    position.x,
+                    second_area.x,
+                    first_area.width > 0 && second_area.width > 0,
+                ),
+                SplitAxis::Vertical => (
+                    position.y,
+                    second_area.y,
+                    first_area.height > 0 && second_area.height > 0,
+                ),
             };
+            let on_seam = nonempty && (second_origin - 1..=second_origin).contains(&coordinate);
             on_seam.then(|| DividerHandle {
                 path: path.clone(),
                 axis: *axis,
                 split_area: area,
+                grab_offset: (i32::from(coordinate) - i32::from(second_origin)) as i16,
             })
         })
     }
@@ -224,6 +229,7 @@ pub struct DividerHandle {
     pub path: Vec<bool>,
     pub axis: SplitAxis,
     pub split_area: Rect,
+    grab_offset: i16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,11 +352,16 @@ impl PanelLayout {
         if *axis != handle.axis {
             return false;
         }
-        let (offset, size) = match axis {
-            SplitAxis::Horizontal => (col.saturating_sub(area.x), area.width),
-            SplitAxis::Vertical => (row.saturating_sub(area.y), area.height),
+        let (_, second_area) = split_rect(area, *axis, *ratio);
+        let (coordinate, origin, second_origin, size) = match axis {
+            SplitAxis::Horizontal => (col, area.x, second_area.x, area.width),
+            SplitAxis::Vertical => (row, area.y, second_area.y, area.height),
         };
-        set_split_ratio(ratio, f32::from(offset) / f32::from(size))
+        let divider = f32::from(coordinate) - f32::from(handle.grab_offset);
+        if divider == f32::from(second_origin) {
+            return false;
+        }
+        set_split_ratio(ratio, (divider - f32::from(origin)) / f32::from(size))
     }
 
     /// Resize the nearest enclosing split on the given axis. Positive deltas grow the panel.
@@ -466,21 +477,62 @@ impl PanelLayout {
     }
 
     pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path
+        static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+
+        let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create layout directory {}", parent.display())
-            })?;
-        }
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create layout directory {}", parent.display()))?;
         let json = serde_json::to_vec_pretty(&self.root).context("failed to serialize layout")?;
-        fs::write(path, json).with_context(|| format!("failed to write layout {}", path.display()))
+        let (temp_path, mut file) = loop {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".actions-tui-layout-{}-{id}.tmp", std::process::id());
+            if path
+                .file_name()
+                .is_some_and(|target| target == name.as_str())
+            {
+                continue;
+            }
+            let temp_path = parent.join(name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+            {
+                Ok(file) => break (temp_path, file),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("failed to create temporary layout {}", temp_path.display())
+                    });
+                }
+            }
+        };
+
+        let written = file.write_all(&json).and_then(|()| file.sync_all());
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&temp_path, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        result.with_context(|| format!("failed to save layout {}", path.display()))
     }
 
     pub fn load_from_path(path: &Path) -> anyhow::Result<Self> {
-        let json =
-            fs::read(path).with_context(|| format!("failed to read layout {}", path.display()))?;
+        let mut json = Vec::new();
+        File::open(path)
+            .and_then(|file| {
+                file.take(MAX_LAYOUT_BYTES as u64 + 1)
+                    .read_to_end(&mut json)
+            })
+            .with_context(|| format!("failed to read layout {}", path.display()))?;
+        ensure!(
+            json.len() <= MAX_LAYOUT_BYTES,
+            "layout {} exceeds {MAX_LAYOUT_BYTES} bytes",
+            path.display()
+        );
         let mut root: LayoutNode = serde_json::from_slice(&json)
             .with_context(|| format!("failed to parse layout {}", path.display()))?;
         let mut panels = Vec::with_capacity(PanelId::ALL.len());
@@ -552,7 +604,6 @@ mod tests {
     use DropZone::{Bottom, Center, Left, Right, Top};
     use PanelId::{Details, Jobs, Logs, Runs};
     use SplitAxis::{Horizontal, Vertical};
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const ZONES: [DropZone; 5] = [Center, Left, Right, Top, Bottom];
 
@@ -676,33 +727,42 @@ mod tests {
             path: vec![],
             axis: Horizontal,
             split_area: area,
+            grab_offset: 0,
         };
         let left = DividerHandle {
             path: vec![false],
             axis: Vertical,
             split_area: Rect::new(7, 9, 34, 100),
+            grab_offset: 0,
         };
         let right = DividerHandle {
             path: vec![true],
             axis: Vertical,
             split_area: Rect::new(41, 9, 66, 100),
+            grab_offset: 0,
         };
 
-        for (col, row, divider) in [
-            (40, 9, &root),
-            (41, 108, &root),
-            (7, 56, &left),
-            (7, 57, &left),
-            (40, 56, &left),
-            (40, 57, &left),
-            (41, 86, &right),
-            (41, 87, &right),
-            (106, 86, &right),
-            (106, 87, &right),
-            (41, 57, &root),
-            (40, 87, &root),
+        for (col, row, divider, grab_offset) in [
+            (40, 9, &root, -1),
+            (41, 108, &root, 0),
+            (7, 56, &left, -1),
+            (7, 57, &left, 0),
+            (40, 56, &left, -1),
+            (40, 57, &left, 0),
+            (41, 86, &right, -1),
+            (41, 87, &right, 0),
+            (106, 86, &right, -1),
+            (106, 87, &right, 0),
+            (41, 57, &root, 0),
+            (40, 87, &root, -1),
         ] {
-            assert_eq!(layout.divider_at(area, col, row).as_ref(), Some(divider));
+            assert_eq!(
+                layout.divider_at(area, col, row),
+                Some(DividerHandle {
+                    grab_offset,
+                    ..divider.clone()
+                })
+            );
         }
 
         for (col, row) in [
@@ -722,6 +782,30 @@ mod tests {
         for (width, height) in [(0, 100), (100, 0), (0, 0), (1, 1)] {
             let area = Rect::new(7, 9, width, height);
             assert_eq!(layout.divider_at(area, area.x, area.y), None);
+        }
+    }
+
+    #[test]
+    fn divider_grabs_preserve_the_split_until_the_pointer_moves() {
+        let area = Rect::new(7, 9, 101, 101);
+        for (col, row, dx, dy, panel) in [
+            (40, 12, 1, 0, 0),
+            (41, 12, 1, 0, 0),
+            (42, 87, 0, 1, 2),
+            (42, 88, 0, 1, 2),
+        ] {
+            let mut layout = PanelLayout::default_layout();
+            let original = layout.root.clone();
+            let before = layout.compute_rects(area);
+            let handle = layout.divider_at(area, col, row).unwrap();
+            assert!(!layout.resize_divider(&handle, col, row));
+            assert_eq!(layout.root, original);
+            assert_eq!(layout.compute_rects(area), before);
+
+            assert!(layout.resize_divider(&handle, col + dx, row + dy));
+            let after = layout.compute_rects(area);
+            assert_eq!(after[panel].1.width, before[panel].1.width + dx);
+            assert_eq!(after[panel].1.height, before[panel].1.height + dy);
         }
     }
 
@@ -776,6 +860,7 @@ mod tests {
                 path,
                 axis: Vertical,
                 split_area: area,
+                grab_offset: 0,
             };
             assert!(!layout.resize_divider(&invalid, 42, 87));
         }
@@ -783,6 +868,7 @@ mod tests {
             path: vec![],
             axis: Vertical,
             split_area: area,
+            grab_offset: 0,
         };
         assert!(!layout.resize_divider(&wrong_axis, 41, 9));
         assert_eq!(layout.root, original);
@@ -859,6 +945,61 @@ mod tests {
         assert_eq!(loaded.root, layout.root);
         loaded.cycle_preset();
         assert_eq!(loaded.root, Preset::FocusLogs.tree());
+    }
+
+    #[test]
+    fn layout_save_atomically_replaces_an_existing_file() {
+        let directory = TempDirectory::new();
+        let path = directory.layout_path();
+        let mut layout = PanelLayout::default_layout();
+        layout.save_to_path(&path).unwrap();
+        let original = layout.root.clone();
+        let mut old_file = File::open(&path).unwrap();
+
+        layout.cycle_preset();
+        layout.save_to_path(&path).unwrap();
+        assert_eq!(
+            PanelLayout::load_from_path(&path).unwrap().root,
+            layout.root
+        );
+        let mut old_json = Vec::new();
+        old_file.read_to_end(&mut old_json).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<LayoutNode>(&old_json).unwrap(),
+            original
+        );
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn layout_save_cleans_up_when_the_destination_cannot_be_replaced() {
+        let directory = TempDirectory::new();
+        let path = directory.layout_path();
+        fs::create_dir_all(&path).unwrap();
+
+        assert!(PanelLayout::default_layout().save_to_path(&path).is_err());
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn loading_layout_accepts_the_size_limit_and_rejects_an_extra_byte() {
+        let directory = TempDirectory::new();
+        let path = directory.layout_path();
+        let layout = PanelLayout::default_layout();
+        layout.save_to_path(&path).unwrap();
+        let mut json = fs::read(&path).unwrap();
+        json.resize(MAX_LAYOUT_BYTES, b' ');
+        fs::write(&path, &json).unwrap();
+        assert_eq!(
+            PanelLayout::load_from_path(&path).unwrap().root,
+            layout.root
+        );
+
+        json.push(b' ');
+        fs::write(&path, &json).unwrap();
+        let error = PanelLayout::load_from_path(&path).unwrap_err();
+        assert!(error.to_string().contains("exceeds 65536 bytes"));
     }
 
     #[test]
