@@ -1,0 +1,238 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Identifiers for the dockable/draggable panels in the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PanelId {
+    Runs,
+    Jobs,
+    Logs,
+    Details,
+}
+
+impl PanelId {
+    pub const ALL: [PanelId; 4] = [
+        PanelId::Runs,
+        PanelId::Jobs,
+        PanelId::Logs,
+        PanelId::Details,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            PanelId::Runs => "Workflow Runs",
+            PanelId::Jobs => "Jobs & Steps",
+            PanelId::Logs => "Log Viewer",
+            PanelId::Details => "Run Details",
+        }
+    }
+
+    pub fn short_key(self) -> char {
+        match self {
+            PanelId::Runs => '1',
+            PanelId::Jobs => '2',
+            PanelId::Logs => '3',
+            PanelId::Details => '4',
+        }
+    }
+}
+
+/// Execution status of a workflow run, job, or step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Queued,
+    InProgress,
+    Completed,
+    Waiting,
+    Pending,
+    Requested,
+    #[serde(other)]
+    Unknown,
+}
+
+impl RunStatus {
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            RunStatus::Queued
+                | RunStatus::InProgress
+                | RunStatus::Waiting
+                | RunStatus::Pending
+                | RunStatus::Requested
+        )
+    }
+}
+
+/// Final conclusion of a completed workflow run, job, or step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Conclusion {
+    Success,
+    Failure,
+    Cancelled,
+    Skipped,
+    TimedOut,
+    ActionRequired,
+    Neutral,
+    Stale,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Conclusion {
+    pub fn is_failure(self) -> bool {
+        matches!(
+            self,
+            Conclusion::Failure | Conclusion::TimedOut | Conclusion::ActionRequired
+        )
+    }
+}
+
+/// A GitHub Actions workflow run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowRun {
+    pub id: u64,
+    pub workflow_id: u64,
+    pub name: String,
+    pub display_title: String,
+    pub head_branch: String,
+    pub head_sha: String,
+    pub event: String,
+    pub status: RunStatus,
+    pub conclusion: Option<Conclusion>,
+    pub run_number: u64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub run_started_at: Option<DateTime<Utc>>,
+    pub html_url: String,
+    /// Estimated total duration in seconds, derived from recent completed runs of this workflow.
+    pub estimated_duration_secs: Option<u64>,
+}
+
+impl WorkflowRun {
+    pub fn is_failed(&self) -> bool {
+        self.conclusion.is_some_and(Conclusion::is_failure)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.status.is_active()
+    }
+
+    pub fn elapsed_secs(&self, now: DateTime<Utc>) -> u64 {
+        let start = self.run_started_at.unwrap_or(self.created_at);
+        let end = if self.status == RunStatus::Completed {
+            self.updated_at
+        } else {
+            now
+        };
+        (end - start).num_seconds().max(0) as u64
+    }
+
+    pub fn remaining_secs(&self, now: DateTime<Utc>) -> Option<u64> {
+        if !self.is_active() {
+            return None;
+        }
+        let est = self.estimated_duration_secs?;
+        let elapsed = self.elapsed_secs(now);
+        Some(est.saturating_sub(elapsed))
+    }
+}
+
+/// A single step inside a GitHub Actions job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobStep {
+    pub number: u64,
+    pub name: String,
+    pub status: RunStatus,
+    pub conclusion: Option<Conclusion>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl JobStep {
+    pub fn elapsed_secs(&self, now: DateTime<Utc>) -> Option<u64> {
+        let start = self.started_at?;
+        let end = self.completed_at.unwrap_or(now);
+        Some((end - start).num_seconds().max(0) as u64)
+    }
+}
+
+/// A GitHub Actions job belonging to a workflow run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    pub id: u64,
+    pub run_id: u64,
+    pub name: String,
+    pub status: RunStatus,
+    pub conclusion: Option<Conclusion>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub runner_name: Option<String>,
+    pub html_url: String,
+    pub steps: Vec<JobStep>,
+    /// Estimated total duration in seconds, derived from historical job durations or step progress.
+    pub estimated_duration_secs: Option<u64>,
+}
+
+impl Job {
+    pub fn is_failed(&self) -> bool {
+        self.conclusion.is_some_and(Conclusion::is_failure)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.status.is_active()
+    }
+
+    pub fn elapsed_secs(&self, now: DateTime<Utc>) -> u64 {
+        let Some(start) = self.started_at else {
+            return 0;
+        };
+        let end = self.completed_at.unwrap_or(now);
+        (end - start).num_seconds().max(0) as u64
+    }
+
+    /// Remaining seconds estimate if active and an estimate is available.
+    pub fn remaining_secs(&self, now: DateTime<Utc>) -> Option<u64> {
+        if !self.is_active() {
+            return None;
+        }
+        let est = self.estimated_duration_secs?;
+        let elapsed = self.elapsed_secs(now);
+        Some(est.saturating_sub(elapsed))
+    }
+
+    /// Progress ratio in `0.0..=1.0`.
+    pub fn progress_ratio(&self, now: DateTime<Utc>) -> f64 {
+        if self.status == RunStatus::Completed {
+            return 1.0;
+        }
+        if let Some(est) = self.estimated_duration_secs
+            && est > 0
+        {
+            return (self.elapsed_secs(now) as f64 / est as f64).clamp(0.0, 0.99);
+        }
+        if !self.steps.is_empty() {
+            let done = self
+                .steps
+                .iter()
+                .filter(|s| s.status == RunStatus::Completed)
+                .count();
+            return (done as f64 / self.steps.len() as f64).clamp(0.0, 0.99);
+        }
+        0.0
+    }
+}
+
+/// Format a duration in seconds compactly, e.g. `42s`, `3m 12s`, `1h 04m`.
+pub fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        format!("{h}h {m:02}m")
+    }
+}
