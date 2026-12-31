@@ -21,18 +21,34 @@ A native, pure-Rust terminal UI for GitHub Actions. Failed jobs open straight to
 
 ---
 
-## Quick Start
+## Install
 
 Requires **Rust 1.91+** (edition 2024). Zero C/OpenSSL system libraries needed (`reqwest` uses `rustls`).
 
+### With Cargo
 ```bash
-# 1. Try the interactive demo immediately (no GitHub token needed)
-cargo run --release --locked -- --demo
+cargo install --git https://github.com/MacHatter1/actions-tui --locked
+```
 
-# 2. Or install locally
+### From source
+```bash
+git clone https://github.com/MacHatter1/actions-tui.git
+cd actions-tui
 cargo install --path . --locked
+```
 
-# 3. Monitor any GitHub repo (auto-detects git `origin` + `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`)
+### Prebuilt binaries
+Download an archive for macOS (Apple Silicon / Intel), Linux (`x86_64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/MacHatter1/actions-tui/releases) and place `actions-tui` on your `PATH`.
+
+---
+
+## Quick Start
+
+```bash
+# Try the interactive demo immediately (no GitHub token needed)
+actions-tui --demo
+
+# Monitor any GitHub repo (auto-detects git `origin` + `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`)
 actions-tui
 actions-tui --repo owner/name
 ```
