@@ -235,10 +235,11 @@ impl RequestState {
         self.rate_limit.update(headers);
         if status.is_success() || status == StatusCode::NOT_MODIFIED {
             self.consecutive_failures = 0;
-        } else if matches!(
-            status,
-            StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
-        ) {
+        } else if status == StatusCode::TOO_MANY_REQUESTS
+            || (status == StatusCode::FORBIDDEN
+                && (headers.contains_key("retry-after")
+                    || read_header::<u32>(headers, "x-ratelimit-remaining") == Some(0)))
+        {
             let delay = read_header(headers, "retry-after")
                 .map(Duration::from_secs)
                 .or_else(|| {

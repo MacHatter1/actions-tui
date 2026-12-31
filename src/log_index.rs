@@ -56,6 +56,10 @@ impl LogIndex {
         self.line_starts.len()
     }
 
+    pub fn raw_bytes_len(&self) -> usize {
+        self.raw.len()
+    }
+
     pub fn raw_line(&self, idx: usize) -> Option<&str> {
         let start = *self.line_starts.get(idx)?;
         let end = self

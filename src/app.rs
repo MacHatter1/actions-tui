@@ -277,15 +277,13 @@ impl GitHubRequests {
     fn dispatch(&mut self) -> Result<()> {
         // One request in flight keeps fast selection changes from creating a request backlog.
         if self.in_flight.is_none() && self.backoff.is_none() {
-            let next = if let Some(run) = self.jobs.take() {
-                Some(Fetch::Jobs(run))
-            } else if let Some(job) = self.log.take() {
-                Some(Fetch::Log(job))
-            } else if self.runs {
+            let next = if self.runs {
                 self.runs = false;
                 Some(Fetch::Runs)
+            } else if let Some(run) = self.jobs.take() {
+                Some(Fetch::Jobs(run))
             } else {
-                None
+                self.log.take().map(Fetch::Log)
             };
             if let Some(command) = next {
                 self.commands
@@ -911,7 +909,9 @@ impl App {
         if self.search_editing || self.search_query.is_empty() {
             return;
         }
-        if self.log.line_count() > BLOCKING_SEARCH_THRESHOLD
+        const BLOCKING_SEARCH_BYTES: usize = 256 * 1024;
+        if (self.log.line_count() > BLOCKING_SEARCH_THRESHOLD
+            || self.log.raw_bytes_len() > BLOCKING_SEARCH_BYTES)
             && tokio::runtime::Handle::try_current().is_ok()
         {
             self.pending_search = Some(jump);
