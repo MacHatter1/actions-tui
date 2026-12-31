@@ -31,7 +31,7 @@ impl LogIndex {
 
             let idx = index.line_starts.len();
             index.line_starts.push(start);
-            let line = clean(line_content(&index.raw[start..end]));
+            let line = clean(line_content(&index.raw[start..end]), false);
             let (error, warning) = classify(line.as_bytes());
             if error {
                 index.error_lines.push(idx);
@@ -69,13 +69,34 @@ impl LogIndex {
         Some(line_content(&self.raw[start..end]))
     }
 
+    /// Returns a borrowed line with its ANSI sequences intact.
+    /// A timestamp is removable here when it starts at the first raw byte.
+    pub fn raw_line_with_ansi(&self, idx: usize, include_timestamp: bool) -> Option<&str> {
+        let line = self.raw_line(idx)?;
+        Some(if include_timestamp {
+            line
+        } else {
+            strip_timestamp(line)
+        })
+    }
+
     pub fn display_line(&self, idx: usize) -> Option<String> {
         self.clean_line(idx).map(Cow::into_owned)
     }
 
     /// Returns display text, borrowing from the log when no ANSI escapes need removal.
     pub fn clean_line(&self, idx: usize) -> Option<Cow<'_, str>> {
-        self.raw_line(idx).map(clean)
+        self.clean_line_with_timestamp(idx, false)
+    }
+
+    /// Returns display text with ANSI escapes removed and the timestamp optionally retained.
+    pub fn clean_line_with_timestamp(
+        &self,
+        idx: usize,
+        include_timestamp: bool,
+    ) -> Option<Cow<'_, str>> {
+        self.raw_line(idx)
+            .map(|line| clean(line, include_timestamp))
     }
 
     /// Returns up to `height` rows starting at `scroll`.
@@ -90,6 +111,23 @@ impl LogIndex {
 
     pub fn error_lines(&self) -> &[usize] {
         &self.error_lines
+    }
+
+    /// Returns sorted, unique line indices within `context` rows of any error.
+    pub fn error_context_lines(&self, context: usize) -> Vec<usize> {
+        let mut lines = Vec::new();
+        let mut next = 0;
+        let line_count = self.line_count();
+        for &error in self.error_lines() {
+            let start = error.saturating_sub(context).max(next);
+            let end = error
+                .saturating_add(1)
+                .saturating_add(context)
+                .min(line_count);
+            lines.extend(start..end);
+            next = end;
+        }
+        lines
     }
 
     pub fn warning_lines(&self) -> &[usize] {
@@ -156,6 +194,45 @@ impl LogIndex {
         matches
     }
 
+    /// Finds a matching Actions group header, or the first standalone phrase as a fallback.
+    pub fn find_step_line(&self, step_name: &str) -> Option<usize> {
+        const GROUP: &str = "##[group]";
+        let step_name = step_name.trim().to_lowercase();
+        if step_name.is_empty() {
+            return None;
+        }
+
+        let finder = Finder::new(step_name.as_bytes());
+        let mut fallback = None;
+        let mut scratch = String::new();
+        for idx in 0..self.line_count() {
+            let line = self.clean_line(idx)?;
+            let group = strip_prefix_ignore_ascii_case(line.as_bytes(), GROUP.as_bytes()).is_some();
+            if !group && fallback.is_some() {
+                continue;
+            }
+
+            let folded;
+            let text = if line.is_ascii() {
+                scratch.clear();
+                scratch.push_str(&line);
+                scratch.make_ascii_lowercase();
+                &scratch
+            } else {
+                folded = line.to_lowercase();
+                &folded
+            };
+
+            if group && finder.find(&text.as_bytes()[GROUP.len()..]).is_some() {
+                return Some(idx);
+            }
+            if fallback.is_none() && contains_step_phrase(text, &finder, step_name.len()) {
+                fallback = Some(idx);
+            }
+        }
+        fallback
+    }
+
     /// Limits scrolling to the last full page. A zero-height viewport can reach EOF.
     pub fn clamp_scroll(&self, scroll: usize, viewport_height: usize) -> usize {
         scroll.min(self.line_count().saturating_sub(viewport_height))
@@ -167,9 +244,13 @@ fn line_content(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
-fn clean(line: &str) -> Cow<'_, str> {
+fn clean(line: &str, include_timestamp: bool) -> Cow<'_, str> {
     let Some(escape) = memchr(0x1b, line.as_bytes()) else {
-        return Cow::Borrowed(strip_timestamp(line));
+        return Cow::Borrowed(if include_timestamp {
+            line
+        } else {
+            strip_timestamp(line)
+        });
     };
 
     let mut output = String::with_capacity(line.len());
@@ -180,9 +261,26 @@ fn clean(line: &str) -> Cow<'_, str> {
         rest = after_escape(&rest[escape + 1..]);
     }
     output.push_str(rest);
-    let timestamp_len = output.len() - strip_timestamp(&output).len();
-    output.drain(..timestamp_len);
+    if !include_timestamp {
+        let timestamp_len = output.len() - strip_timestamp(&output).len();
+        output.drain(..timestamp_len);
+    }
     Cow::Owned(output)
+}
+
+fn contains_step_phrase(line: &str, finder: &Finder<'_>, phrase_len: usize) -> bool {
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let mut search_start = 0;
+    while let Some(offset) = finder.find(&line.as_bytes()[search_start..]) {
+        let start = search_start + offset;
+        let end = start + phrase_len;
+        if !line[..start].ends_with(is_word) && !line[end..].starts_with(is_word) {
+            return true;
+        }
+        // Keep overlapping matches eligible, even when the first match is embedded in a word.
+        search_start = start + 1;
+    }
+    false
 }
 
 fn after_escape(rest: &str) -> &str {
@@ -469,6 +567,82 @@ mod tests {
     }
 
     #[test]
+    fn reads_raw_lines_with_ansi_and_optional_timestamps() {
+        let index = LogIndex::from_text(
+            concat!(
+                "2026-12-31T10:11:12.123Z \x1b[31merror: 雪\x1b[0m\r\n",
+                "2026-12-31T10:11:12+01:30\t\x1b[32mok\x1b[0m\n",
+                "\x1b[2K\x1b[31merror: bare\x1b[0m\n",
+                "2026-12-31T10:11:12Z\n",
+                "\n",
+            )
+            .into(),
+        );
+
+        assert_eq!(
+            index.raw_line_with_ansi(0, true),
+            Some("2026-12-31T10:11:12.123Z \x1b[31merror: 雪\x1b[0m")
+        );
+        assert_eq!(
+            index.raw_line_with_ansi(0, false),
+            Some("\x1b[31merror: 雪\x1b[0m")
+        );
+        assert_eq!(
+            index.raw_line_with_ansi(1, false),
+            Some("\x1b[32mok\x1b[0m")
+        );
+        for include_timestamp in [false, true] {
+            assert_eq!(
+                index.raw_line_with_ansi(2, include_timestamp),
+                index.raw_line(2)
+            );
+            assert_eq!(index.raw_line_with_ansi(4, include_timestamp), Some(""));
+            assert_eq!(index.raw_line_with_ansi(5, include_timestamp), None);
+        }
+        assert_eq!(index.raw_line_with_ansi(3, false), Some(""));
+    }
+
+    #[test]
+    fn cleans_lines_with_optional_timestamps_and_borrows_plain_text() {
+        let index = LogIndex::from_text(
+            concat!(
+                "2026-12-31T10:11:12Z plain\r\n",
+                "\x1b[2K\x1b[32m2026-12-31T10:11:12Z Ω\x1b[0m\n",
+                "\n",
+            )
+            .into(),
+        );
+
+        assert!(matches!(
+            index.clean_line_with_timestamp(0, true),
+            Some(Cow::Borrowed("2026-12-31T10:11:12Z plain"))
+        ));
+        assert!(matches!(
+            index.clean_line_with_timestamp(0, false),
+            Some(Cow::Borrowed("plain"))
+        ));
+        assert_eq!(
+            index.clean_line_with_timestamp(1, true).as_deref(),
+            Some("2026-12-31T10:11:12Z Ω")
+        );
+        assert_eq!(
+            index.clean_line_with_timestamp(1, false).as_deref(),
+            Some("Ω")
+        );
+        for idx in 0..=index.line_count() {
+            assert_eq!(
+                index.clean_line(idx),
+                index.clean_line_with_timestamp(idx, false)
+            );
+        }
+        assert_eq!(
+            index.clean_line_with_timestamp(2, true).as_deref(),
+            Some("")
+        );
+        assert_eq!(index.clean_line_with_timestamp(3, true), None);
+    }
+
+    #[test]
     fn detects_error_and_warning_signatures() {
         let errors = [
             "2026-12-31T10:11:12Z ##[error]step failed",
@@ -564,6 +738,29 @@ mod tests {
     }
 
     #[test]
+    fn collects_error_context_with_clamped_and_overlapping_ranges() {
+        for raw in ["", "\n", "okay\nwarning: slow"] {
+            let index = LogIndex::from_text(raw.into());
+            assert!(index.error_context_lines(2).is_empty());
+        }
+
+        let start = LogIndex::from_text("error: first\na\nb".into());
+        let end = LogIndex::from_text("a\nb\nerror: last".into());
+        assert_eq!(start.error_context_lines(1), [0, 1]);
+        assert_eq!(end.error_context_lines(1), [1, 2]);
+        assert_eq!(end.error_context_lines(usize::MAX), [0, 1, 2]);
+        assert_eq!(
+            LogIndex::from_text("FAILED".into()).error_context_lines(1),
+            [0]
+        );
+
+        let index = LogIndex::from_text("a\nFAILED\nb\nFAILED\nc\nd\ne\nFAILED\nf\ng".into());
+        assert_eq!(index.error_context_lines(0), [1, 3, 7]);
+        assert_eq!(index.error_context_lines(1), [0, 1, 2, 3, 4, 6, 7, 8]);
+        assert_eq!(index.error_context_lines(2), (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn searches_display_text_case_insensitively() {
         let index = LogIndex::from_text(
             "2026-12-31T10:11:12Z compiling CrAtE\ncr\x1b[32mATE\x1b[0m\nÉchec crate\ncrcrATE\ncrat".into(),
@@ -575,6 +772,47 @@ mod tests {
         assert!(index.search("32m").is_empty());
         assert!(index.search("").is_empty());
         assert!(LogIndex::empty().search("crate").is_empty());
+    }
+
+    #[test]
+    fn finds_the_first_matching_actions_group_before_fallbacks() {
+        let index = LogIndex::from_text(
+            concat!(
+                "run unit tests\n",
+                "##[group]Compile workspace\n",
+                "2026-12-31T10:11:12Z \x1b[32m##[GROUP]Run Unit Tests\x1b[0m\n",
+                "##[group]Run unit tests again\n",
+            )
+            .into(),
+        );
+
+        assert_eq!(index.find_step_line(" uNiT tEsTs "), Some(2));
+        assert_eq!(index.find_step_line("compile WORK"), Some(1));
+        assert_eq!(index.find_step_line(""), None);
+        assert_eq!(index.find_step_line(" \t\n"), None);
+        assert_eq!(index.find_step_line("publish"), None);
+        assert_eq!(LogIndex::empty().find_step_line("publish"), None);
+    }
+
+    #[test]
+    fn falls_back_to_a_standalone_phrase_in_cleaned_text() {
+        let index = LogIndex::from_text(
+            concat!(
+                "preunit tests\n",
+                "unit tests_extra\n",
+                "compiledéchec\n",
+                "2026-12-31T10:11:12Z Running \x1b[32munit tests\x1b[0m…\n",
+                "##[group]Compile workspace\n",
+                "[ÉCHEC]\n",
+                "unit tests\n",
+                "xfoo foo foo\n",
+            )
+            .into(),
+        );
+
+        assert_eq!(index.find_step_line("UNIT TESTS"), Some(3));
+        assert_eq!(index.find_step_line("échec"), Some(5));
+        assert_eq!(index.find_step_line("foo foo"), Some(7));
     }
 
     #[test]

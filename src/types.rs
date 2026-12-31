@@ -2,7 +2,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Identifiers for the dockable/draggable panels in the TUI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PanelId {
     Runs,
     Jobs,
@@ -256,14 +257,37 @@ pub fn workspace_area(terminal_area: ratatui::layout::Rect) -> ratatui::layout::
     )
 }
 
+/// Color theme mode for the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum ThemeMode {
+    /// Adapts to the host terminal background (`Color::Reset`).
+    #[default]
+    Auto,
+    /// Explicit dark palette.
+    Dark,
+    /// Explicit light palette.
+    Light,
+}
+
+/// Result of hit-testing a mouse click inside the Runs or Jobs panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListHit {
+    Run(usize),
+    Job(usize),
+    Step { job: usize, step: usize },
+}
+
 /// Immutable snapshot of application state passed to `ui::render`.
 pub struct UiState<'a> {
     pub now: DateTime<Utc>,
     pub repo_label: &'a str,
     pub is_demo: bool,
+    pub theme: ThemeMode,
     pub layout: &'a crate::layout::PanelLayout,
+    pub zoomed: Option<PanelId>,
     pub focused: PanelId,
     pub drag: Option<crate::layout::DragState>,
+    pub resize_active: bool,
     pub runs: &'a [WorkflowRun],
     pub selected_run: usize,
     pub jobs: &'a [Job],
@@ -272,6 +296,12 @@ pub struct UiState<'a> {
     pub log_scroll: usize,
     pub log_hscroll: usize,
     pub log_loading: bool,
+    pub errors_only: bool,
+    pub visible_log_indices: Option<&'a [usize]>,
+    pub show_timestamps: bool,
+    pub log_wrap: bool,
+    pub follow_log: bool,
+    pub spinner_frame: usize,
     pub search_query: &'a str,
     pub search_active: bool,
     pub search_matches: &'a [usize],

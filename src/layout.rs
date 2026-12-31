@@ -1,8 +1,16 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, ensure};
 use ratatui::layout::{Position, Rect};
+use serde::{Deserialize, Serialize};
 
 use crate::types::PanelId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+const MIN_SPLIT_RATIO: f32 = 0.15;
+const MAX_SPLIT_RATIO: f32 = 0.85;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitAxis {
     /// Place the first panel on the left and the second on the right.
     Horizontal,
@@ -32,7 +40,7 @@ impl DropZone {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LayoutNode {
     Leaf(PanelId),
     Split {
@@ -41,6 +49,12 @@ pub enum LayoutNode {
         first: Box<LayoutNode>,
         second: Box<LayoutNode>,
     },
+}
+
+enum PanelResize {
+    Missing,
+    NeedsSplit,
+    FoundSplit(bool),
 }
 
 impl LayoutNode {
@@ -79,6 +93,95 @@ impl LayoutNode {
         }
     }
 
+    fn divider_at(
+        &self,
+        area: Rect,
+        position: Position,
+        path: &mut Vec<bool>,
+    ) -> Option<DividerHandle> {
+        let Self::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return None;
+        };
+
+        let (first_area, second_area) = split_rect(area, *axis, *ratio);
+        let (child, child_area, in_second) = if first_area.contains(position) {
+            (first, first_area, false)
+        } else {
+            (second, second_area, true)
+        };
+        path.push(in_second);
+        let child_divider = child.divider_at(child_area, position, path);
+        path.pop();
+
+        child_divider.or_else(|| {
+            let on_seam = match axis {
+                SplitAxis::Horizontal => {
+                    first_area.width > 0
+                        && second_area.width > 0
+                        && (first_area.right().saturating_sub(1)..=second_area.x)
+                            .contains(&position.x)
+                }
+                SplitAxis::Vertical => {
+                    first_area.height > 0
+                        && second_area.height > 0
+                        && (first_area.bottom().saturating_sub(1)..=second_area.y)
+                            .contains(&position.y)
+                }
+            };
+            on_seam.then(|| DividerHandle {
+                path: path.clone(),
+                axis: *axis,
+                split_area: area,
+            })
+        })
+    }
+
+    fn resize_panel(&mut self, panel: PanelId, axis: SplitAxis, delta: f32) -> PanelResize {
+        match self {
+            Self::Leaf(id) if *id == panel => PanelResize::NeedsSplit,
+            Self::Leaf(_) => PanelResize::Missing,
+            Self::Split {
+                axis: split_axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let (result, ratio_delta) = match first.resize_panel(panel, axis, delta) {
+                    PanelResize::Missing => (second.resize_panel(panel, axis, delta), -delta),
+                    result => (result, delta),
+                };
+                match result {
+                    PanelResize::NeedsSplit if *split_axis == axis => {
+                        PanelResize::FoundSplit(set_split_ratio(ratio, *ratio + ratio_delta))
+                    }
+                    result => result,
+                }
+            }
+        }
+    }
+
+    fn normalize_ratios(&mut self) -> anyhow::Result<()> {
+        if let Self::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        {
+            ensure!(ratio.is_finite(), "split ratio must be finite");
+            *ratio = ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+            first.normalize_ratios()?;
+            second.normalize_ratios()?;
+        }
+        Ok(())
+    }
+
     fn without(self, source: PanelId) -> Option<Self> {
         match self {
             Self::Leaf(panel) => (panel != source).then_some(self),
@@ -113,6 +216,14 @@ impl LayoutNode {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DividerHandle {
+    /// Path from the root, with `false` for the first child and `true` for the second.
+    pub path: Vec<bool>,
+    pub axis: SplitAxis,
+    pub split_area: Rect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +304,62 @@ impl PanelLayout {
             &mut rects,
         );
         rects
+    }
+
+    pub fn compute_rects_with_zoom(
+        &self,
+        area: Rect,
+        zoomed: Option<PanelId>,
+    ) -> Vec<(PanelId, Rect)> {
+        match zoomed {
+            Some(panel) => vec![(panel, area)],
+            None => self.compute_rects(area),
+        }
+    }
+
+    pub fn divider_at(&self, area: Rect, col: u16, row: u16) -> Option<DividerHandle> {
+        let area = Rect::new(area.x, area.y, area.width, area.height);
+        let position = Position::new(col, row);
+        if !area.contains(position) {
+            return None;
+        }
+        self.root.divider_at(area, position, &mut Vec::new())
+    }
+
+    pub fn resize_divider(&mut self, handle: &DividerHandle, col: u16, row: u16) -> bool {
+        let area = handle.split_area;
+        if area.is_empty() {
+            return false;
+        }
+
+        let mut node = &mut self.root;
+        for &in_second in &handle.path {
+            let LayoutNode::Split { first, second, .. } = node else {
+                return false;
+            };
+            node = if in_second { second } else { first };
+        }
+
+        let LayoutNode::Split { axis, ratio, .. } = node else {
+            return false;
+        };
+        if *axis != handle.axis {
+            return false;
+        }
+        let (offset, size) = match axis {
+            SplitAxis::Horizontal => (col.saturating_sub(area.x), area.width),
+            SplitAxis::Vertical => (row.saturating_sub(area.y), area.height),
+        };
+        set_split_ratio(ratio, f32::from(offset) / f32::from(size))
+    }
+
+    /// Resize the nearest enclosing split on the given axis. Positive deltas grow the panel.
+    pub fn resize_panel(&mut self, panel: PanelId, axis: SplitAxis, delta: f32) -> bool {
+        !delta.is_nan()
+            && matches!(
+                self.root.resize_panel(panel, axis, delta),
+                PanelResize::FoundSplit(true)
+            )
     }
 
     pub fn panel_at(&self, area: Rect, col: u16, row: u16) -> Option<PanelId> {
@@ -297,10 +464,68 @@ impl PanelLayout {
         self.root.collect_panels(&mut panels);
         panels
     }
+
+    pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create layout directory {}", parent.display())
+            })?;
+        }
+        let json = serde_json::to_vec_pretty(&self.root).context("failed to serialize layout")?;
+        fs::write(path, json).with_context(|| format!("failed to write layout {}", path.display()))
+    }
+
+    pub fn load_from_path(path: &Path) -> anyhow::Result<Self> {
+        let json =
+            fs::read(path).with_context(|| format!("failed to read layout {}", path.display()))?;
+        let mut root: LayoutNode = serde_json::from_slice(&json)
+            .with_context(|| format!("failed to parse layout {}", path.display()))?;
+        let mut panels = Vec::with_capacity(PanelId::ALL.len());
+        root.collect_panels(&mut panels);
+        for panel in PanelId::ALL {
+            ensure!(
+                panels.iter().filter(|&&id| id == panel).count() == 1,
+                "layout must contain panel {panel:?} exactly once"
+            );
+        }
+        ensure!(
+            panels.len() == PanelId::ALL.len(),
+            "layout has extra panels"
+        );
+        root.normalize_ratios()?;
+        Ok(Self {
+            root,
+            preset: Preset::Dashboard,
+        })
+    }
+
+    pub fn default_config_path() -> Option<PathBuf> {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|home| !home.is_empty())
+                    .map(|home| PathBuf::from(home).join(".config"))
+            })?;
+        Some(config_dir.join("actions-tui").join("layout.json"))
+    }
+}
+
+fn set_split_ratio(ratio: &mut f32, candidate: f32) -> bool {
+    let candidate = candidate.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+    if *ratio == candidate {
+        return false;
+    }
+    *ratio = candidate;
+    true
 }
 
 fn split_rect(area: Rect, axis: SplitAxis, ratio: f32) -> (Rect, Rect) {
-    let ratio = ratio.clamp(0.15, 0.85);
+    let ratio = ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
     let width = area.right() - area.x;
     let height = area.bottom() - area.y;
     match axis {
@@ -326,6 +551,8 @@ mod tests {
     use super::*;
     use DropZone::{Bottom, Center, Left, Right, Top};
     use PanelId::{Details, Jobs, Logs, Runs};
+    use SplitAxis::{Horizontal, Vertical};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const ZONES: [DropZone; 5] = [Center, Left, Right, Top, Bottom];
 
@@ -350,6 +577,35 @@ mod tests {
             for (_, other) in &rects[index + 1..] {
                 assert!(rect.intersection(*other).is_empty());
             }
+        }
+    }
+
+    struct TempDirectory(PathBuf);
+
+    impl TempDirectory {
+        fn new() -> Self {
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+            loop {
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("actions-tui-layout-{}-{id}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("failed to create {}: {error}", path.display()),
+                }
+            }
+        }
+
+        fn layout_path(&self) -> PathBuf {
+            self.0.join("config").join("layout.json")
+        }
+    }
+
+    impl Drop for TempDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -392,6 +648,305 @@ mod tests {
             layout.cycle_preset();
         }
         assert_partition(&layout, Rect::new(u16::MAX - 3, u16::MAX - 3, 3, 3));
+    }
+
+    #[test]
+    fn zoom_fills_the_area_including_zero_dimensions() {
+        let layout = PanelLayout::default_layout();
+        for (width, height) in [(100, 80), (0, 80), (100, 0), (0, 0)] {
+            let area = Rect::new(7, 9, width, height);
+            assert_eq!(
+                layout.compute_rects_with_zoom(area, None),
+                layout.compute_rects(area)
+            );
+            for panel in PanelId::ALL {
+                assert_eq!(
+                    layout.compute_rects_with_zoom(area, Some(panel)),
+                    [(panel, area)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn divider_hit_testing_prefers_children_on_both_sides_of_the_root_seam() {
+        let layout = PanelLayout::default_layout();
+        let area = Rect::new(7, 9, 100, 100);
+        let root = DividerHandle {
+            path: vec![],
+            axis: Horizontal,
+            split_area: area,
+        };
+        let left = DividerHandle {
+            path: vec![false],
+            axis: Vertical,
+            split_area: Rect::new(7, 9, 34, 100),
+        };
+        let right = DividerHandle {
+            path: vec![true],
+            axis: Vertical,
+            split_area: Rect::new(41, 9, 66, 100),
+        };
+
+        for (col, row, divider) in [
+            (40, 9, &root),
+            (41, 108, &root),
+            (7, 56, &left),
+            (7, 57, &left),
+            (40, 56, &left),
+            (40, 57, &left),
+            (41, 86, &right),
+            (41, 87, &right),
+            (106, 86, &right),
+            (106, 87, &right),
+            (41, 57, &root),
+            (40, 87, &root),
+        ] {
+            assert_eq!(layout.divider_at(area, col, row).as_ref(), Some(divider));
+        }
+
+        for (col, row) in [
+            (39, 9),
+            (42, 108),
+            (7, 55),
+            (7, 58),
+            (106, 85),
+            (106, 88),
+            (6, 57),
+            (107, 87),
+            (40, 8),
+            (41, 109),
+        ] {
+            assert_eq!(layout.divider_at(area, col, row), None);
+        }
+        for (width, height) in [(0, 100), (100, 0), (0, 0), (1, 1)] {
+            let area = Rect::new(7, 9, width, height);
+            assert_eq!(layout.divider_at(area, area.x, area.y), None);
+        }
+    }
+
+    #[test]
+    fn resizing_dividers_uses_their_own_axis_origin_and_limits() {
+        let mut layout = PanelLayout::default_layout();
+        let area = Rect::new(7, 9, 100, 100);
+        let horizontal = layout.divider_at(area, 41, 9).unwrap();
+        let vertical = layout.divider_at(area, 42, 87).unwrap();
+
+        assert!(layout.resize_divider(&vertical, 0, 69));
+        assert!(!layout.resize_divider(&vertical, 0, 69));
+        assert_eq!(
+            layout.compute_rects(area)[2],
+            (Logs, Rect::new(41, 9, 66, 60))
+        );
+        assert!(layout.resize_divider(&vertical, 0, 0));
+        assert!(!layout.resize_divider(&vertical, 0, 24));
+        assert_eq!(layout.compute_rects(area)[2].1.height, 15);
+        assert!(layout.resize_divider(&vertical, 0, 120));
+        assert!(!layout.resize_divider(&vertical, 0, 94));
+        assert_eq!(layout.compute_rects(area)[2].1.height, 85);
+
+        assert!(layout.resize_divider(&horizontal, 72, 0));
+        assert!(!layout.resize_divider(&horizontal, 72, 0));
+        assert_eq!(layout.compute_rects(area)[0].1.width, 65);
+        assert!(layout.resize_divider(&horizontal, 0, 0));
+        assert!(!layout.resize_divider(&horizontal, 22, 0));
+        assert_eq!(layout.compute_rects(area)[0].1.width, 15);
+        assert!(layout.resize_divider(&horizontal, 120, 0));
+        assert!(!layout.resize_divider(&horizontal, 92, 0));
+        assert_eq!(layout.compute_rects(area)[0].1.width, 85);
+    }
+
+    #[test]
+    fn resizing_rejects_empty_divider_areas_and_invalid_paths() {
+        let mut layout = PanelLayout::default_layout();
+        let original = layout.root.clone();
+        let area = Rect::new(7, 9, 100, 100);
+        for (col, row) in [(41, 9), (42, 87)] {
+            let divider = layout.divider_at(area, col, row).unwrap();
+            for (width, height) in [(0, 100), (100, 0), (0, 0)] {
+                let empty = DividerHandle {
+                    split_area: Rect::new(7, 9, width, height),
+                    ..divider.clone()
+                };
+                assert!(!layout.resize_divider(&empty, col, row));
+            }
+        }
+        for path in [vec![true, false], vec![true, false, true]] {
+            let invalid = DividerHandle {
+                path,
+                axis: Vertical,
+                split_area: area,
+            };
+            assert!(!layout.resize_divider(&invalid, 42, 87));
+        }
+        let wrong_axis = DividerHandle {
+            path: vec![],
+            axis: Vertical,
+            split_area: area,
+        };
+        assert!(!layout.resize_divider(&wrong_axis, 41, 9));
+        assert_eq!(layout.root, original);
+    }
+
+    #[test]
+    fn keyboard_resize_grows_and_shrinks_panels_on_either_side() {
+        let area = Rect::new(7, 9, 100, 100);
+        for (panel, axis, index, initial) in [
+            (Runs, Horizontal, 0, 34),
+            (Logs, Horizontal, 2, 66),
+            (Runs, Vertical, 0, 48),
+            (Jobs, Vertical, 1, 52),
+        ] {
+            let mut layout = PanelLayout::default_layout();
+            let size = |layout: &PanelLayout| {
+                let rect = layout.compute_rects(area)[index].1;
+                match axis {
+                    Horizontal => rect.width,
+                    Vertical => rect.height,
+                }
+            };
+            assert_eq!(size(&layout), initial);
+            assert!(layout.resize_panel(panel, axis, 0.10));
+            assert_eq!(size(&layout), initial + 10);
+            assert!(layout.resize_panel(panel, axis, -0.20));
+            assert_eq!(size(&layout), initial - 10);
+            assert!(!layout.resize_panel(panel, axis, 0.0));
+            assert!(!layout.resize_panel(panel, axis, f32::NAN));
+            assert_eq!(size(&layout), initial - 10);
+        }
+    }
+
+    #[test]
+    fn keyboard_resize_uses_the_nearest_split_even_at_its_limit() {
+        let mut layout = PanelLayout {
+            root: Preset::Stacked.tree(),
+            preset: Preset::Stacked,
+        };
+        let area = Rect::new(7, 9, 100, 200);
+        let initial = layout.compute_rects(area);
+        assert!(!layout.resize_panel(Runs, Horizontal, 0.10));
+        assert_eq!(layout.compute_rects(area), initial);
+
+        assert!(layout.resize_panel(Jobs, Vertical, 1.0));
+        assert!(!layout.resize_panel(Jobs, Vertical, 0.10));
+        let grown = layout.compute_rects(area);
+        assert_eq!((grown[0].1.height, grown[1].1.height), (15, 85));
+        assert_eq!(grown[2..], initial[2..]);
+
+        assert!(layout.resize_panel(Jobs, Vertical, -1.0));
+        assert!(!layout.resize_panel(Jobs, Vertical, -0.10));
+        let shrunk = layout.compute_rects(area);
+        assert_eq!((shrunk[0].1.height, shrunk[1].1.height), (85, 15));
+        assert_eq!(shrunk[2..], initial[2..]);
+    }
+
+    #[test]
+    fn layout_json_round_trips_a_custom_layout_and_creates_parent_directories() {
+        let directory = TempDirectory::new();
+        let path = directory.layout_path();
+        let mut layout = PanelLayout::default_layout();
+        assert!(layout.move_panel(Runs, Jobs, Right));
+        assert!(layout.resize_panel(Runs, Horizontal, 0.15));
+        layout.save_to_path(&path).unwrap();
+
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\n  \"Split\": {\n"));
+        assert_eq!(
+            serde_json::from_str::<LayoutNode>(&json).unwrap(),
+            layout.root
+        );
+        let mut loaded = PanelLayout::load_from_path(&path).unwrap();
+        assert_eq!(loaded.root, layout.root);
+        loaded.cycle_preset();
+        assert_eq!(loaded.root, Preset::FocusLogs.tree());
+    }
+
+    #[test]
+    fn loading_layout_clamps_finite_ratios_at_every_level() {
+        let directory = TempDirectory::new();
+        let path = directory.layout_path();
+        let layout = PanelLayout {
+            root: LayoutNode::split(
+                Horizontal,
+                -1.0,
+                LayoutNode::split(
+                    Vertical,
+                    1.5,
+                    LayoutNode::Leaf(Runs),
+                    LayoutNode::Leaf(Jobs),
+                ),
+                LayoutNode::split(
+                    Vertical,
+                    0.85,
+                    LayoutNode::Leaf(Logs),
+                    LayoutNode::Leaf(Details),
+                ),
+            ),
+            preset: Preset::Dashboard,
+        };
+        layout.save_to_path(&path).unwrap();
+        let loaded = PanelLayout::load_from_path(&path).unwrap();
+        assert_eq!(
+            loaded.root,
+            LayoutNode::split(
+                Horizontal,
+                0.15,
+                LayoutNode::split(
+                    Vertical,
+                    0.85,
+                    LayoutNode::Leaf(Runs),
+                    LayoutNode::Leaf(Jobs)
+                ),
+                LayoutNode::split(
+                    Vertical,
+                    0.85,
+                    LayoutNode::Leaf(Logs),
+                    LayoutNode::Leaf(Details)
+                ),
+            )
+        );
+    }
+
+    #[test]
+    fn loading_layout_rejects_duplicate_or_missing_panels() {
+        let directory = TempDirectory::new();
+        let path = directory.layout_path();
+        let mut duplicate = PanelLayout::default_layout();
+        *duplicate.root.find_panel_mut(Jobs).unwrap() = LayoutNode::Leaf(Runs);
+        duplicate.save_to_path(&path).unwrap();
+        let error = PanelLayout::load_from_path(&path).unwrap_err();
+        assert!(error.to_string().contains("panel Runs exactly once"));
+
+        let missing = PanelLayout {
+            root: Preset::Dashboard.tree().without(Details).unwrap(),
+            preset: Preset::Dashboard,
+        };
+        missing.save_to_path(&path).unwrap();
+        let error = PanelLayout::load_from_path(&path).unwrap_err();
+        assert!(error.to_string().contains("panel Details exactly once"));
+    }
+
+    #[test]
+    fn loading_layout_rejects_nonfinite_ratios() {
+        let directory = TempDirectory::new();
+        let path = directory.layout_path();
+        let mut layout = PanelLayout::default_layout();
+        let LayoutNode::Split { second, .. } = &mut layout.root else {
+            unreachable!()
+        };
+        let LayoutNode::Split { ratio, .. } = second.as_mut() else {
+            unreachable!()
+        };
+        *ratio = f32::NAN;
+        layout.save_to_path(&path).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\"ratio\": null"));
+        assert!(PanelLayout::load_from_path(&path).is_err());
+        for value in ["NaN", "1e39", "-1e39"] {
+            let invalid = json.replace("\"ratio\": null", &format!("\"ratio\": {value}"));
+            fs::write(&path, invalid).unwrap();
+            assert!(PanelLayout::load_from_path(&path).is_err());
+        }
     }
 
     #[test]
